@@ -1,147 +1,205 @@
-// creatures.js — the island's teeth. Boars root around the forest by day and
-// charge anything that crowds them; wolves come down at night, hunt the
-// player, and will not cross the light of a campfire. Both drop raw meat.
-// Their whole behaviour is here: wander, notice, charge, bite, flee, die.
+// Shorebound — the island's creatures. Boars roam by day and charge when the
+// player comes close; wolves arrive after dark, circle the firelight and hunt
+// anyone caught away from the flame. Pure logic; render.js draws them.
 
-import { clamp, dist2 } from './random.js';
-import { WORLD_W, WORLD_H, FIRE_RADIUS, SCORE_PER_KILL } from './config.js';
+import { CREATURES, PLAYER } from './config.js';
+import { isNight } from './player.js';
+import { makeRng, range } from './random.js';
 
-class Creature {
-  constructor(kind, x, y, hp, speed, damage, radius) {
-    this.kind = kind;
-    this.x = x; this.y = y;
-    this.hp = hp; this.maxHp = hp;
-    this.speed = speed; this.damage = damage; this.r = radius;
-    this.face = Math.random() * Math.PI * 2;
-    this.state = 'wander';
-    this.stateT = Math.random() * 2;
-    this.biteT = 0;
-    this.flash = 0;
-    this.dead = false;
-    this.walkCycle = Math.random() * 6;
+export function createCreatures(world) {
+  const rng = makeRng(`creatures-${world.seed}`);
+  const boars = [];
+  for (let i = 0; i < CREATURES.boars; i++) {
+    boars.push({
+      kind: 'boar',
+      x: 200 + rng() * (world.width - 400),
+      y: 200 + rng() * (world.height - 400),
+      hp: CREATURES.boar.hp,
+      state: 'graze',
+      stateTimer: 2 + rng() * 4,
+      angle: rng() * Math.PI * 2,
+      flash: 0,
+    });
   }
-
-  hit(power, fromAngle, game) {
-    this.hp -= power;
-    this.flash = 1;
-    // Knocked back a step from the blow.
-    this.x += Math.cos(fromAngle) * 10;
-    this.y += Math.sin(fromAngle) * 10;
-    game.sound.grunt();
-    if (this.hp <= 0 && !this.dead) {
-      this.dead = true;
-      game.player.kills += 1;
-      game.score += SCORE_PER_KILL;
-      game.player.addItem('rawMeat', this.kind === 'boar' ? 2 : 1, game);
-      game.toast(this.kind === 'boar' ? 'The boar is down. +2 Raw Meat' : 'The wolf is down. +1 Raw Meat');
-    } else if (this.kind === 'boar' && this.hp <= 1) {
-      this.state = 'flee';
-    } else {
-      this.state = 'charge';
-    }
-  }
+  return { boars, wolves: [], wolvesSpawnedTonight: false, rng };
 }
 
-export class CreaturePack {
-  constructor(world, rng) {
-    this.world = world;
-    this.rng = rng;
-    this.list = [];
-    // A standing population of boars in the woods.
-    for (let i = 0; i < 7; i++) {
-      const spot = this.findSpot(world, rng, 200);
-      if (spot) this.list.push(new Creature('boar', spot.x, spot.y, 3, 96, 7, 17));
-    }
+function dist(a, b) {
+  return Math.hypot(a.x - b.x, a.y - b.y);
+}
+
+function stepToward(c, tx, ty, speed, dt) {
+  const d = Math.hypot(tx - c.x, ty - c.y);
+  if (d < 1) return;
+  c.x += ((tx - c.x) / d) * speed * dt;
+  c.y += ((ty - c.y) / d) * speed * dt;
+  c.angle = Math.atan2(ty - c.y, tx - c.x);
+}
+
+function stepAway(c, tx, ty, speed, dt) {
+  const d = Math.hypot(tx - c.x, ty - c.y) || 1;
+  c.x += ((c.x - tx) / d) * speed * dt;
+  c.y += ((c.y - ty) / d) * speed * dt;
+}
+
+export function spawnWolves(world, creatures) {
+  const { rng } = creatures;
+  for (let i = 0; i < CREATURES.wolvesPerNight; i++) {
+    const angle = rng() * Math.PI * 2;
+    const r = 420 + rng() * 160;
+    creatures.wolves.push({
+      kind: 'wolf',
+      x: world.camp.x + Math.cos(angle) * r,
+      y: world.camp.y + Math.sin(angle) * r,
+      hp: CREATURES.wolf.hp,
+      state: 'stalk',
+      stateTimer: 3 + rng() * 3,
+      angle: rng() * Math.PI * 2,
+      flash: 0,
+    });
+  }
+  creatures.wolvesSpawnedTonight = true;
+}
+
+// One tick for every creature. Returns events main.js turns into sounds and
+// messages: { kind: 'hurt', damage } when the player is bitten or gored.
+export function tickCreatures(world, creatures, player, dt) {
+  const events = [];
+  const night = isNight(world);
+  if (night && !creatures.wolvesSpawnedTonight) spawnWolves(world, creatures);
+  if (!night) {
+    creatures.wolves = [];
+    creatures.wolvesSpawnedTonight = false;
   }
 
-  findSpot(world, rng, awayFromSpawn) {
-    for (let tries = 0; tries < 40; tries++) {
-      const x = rng.range(90, WORLD_W - 90), y = rng.range(90, WORLD_H - 90);
-      const t = world.terrainAt(x, y);
-      if (t !== 2 && t !== 3) continue;
-      if (dist2(x, y, world.spawn.x, world.spawn.y) < awayFromSpawn * awayFromSpawn) continue;
-      return { x, y };
+  const fire = world.fire;
+  const nearFire = fire && fire.lit && dist(player, fire) < 150;
+
+  for (const boar of creatures.boars) {
+    if (boar.flash > 0) boar.flash -= dt;
+    boar.stateTimer -= dt;
+    const d = dist(boar, player);
+    if (boar.state === 'graze') {
+      if (d < 130 && !player.sleeping) {
+        boar.state = 'charge';
+        boar.stateTimer = 2.2;
+      } else if (boar.stateTimer <= 0) {
+        boar.angle = creatures.rng() * Math.PI * 2;
+        boar.stateTimer = 2 + creatures.rng() * 4;
+      }
+      boar.x += Math.cos(boar.angle) * 24 * dt;
+      boar.y += Math.sin(boar.angle) * 24 * dt;
+    } else if (boar.state === 'charge') {
+      stepToward(boar, player.x, player.y, CREATURES.boar.chargeSpeed, dt);
+      if (d < CREATURES.boar.radius + PLAYER.radius + 4) {
+        player.health -= CREATURES.boar.damage;
+        events.push({ kind: 'hurt', damage: CREATURES.boar.damage, by: 'boar' });
+        boar.state = 'graze';
+        boar.stateTimer = 3;
+        stepAway(boar, player.x, player.y, 120, 0.6);
+      } else if (boar.stateTimer <= 0) {
+        boar.state = 'graze';
+        boar.stateTimer = 3;
+      }
     }
-    return null;
+    boar.x = Math.max(40, Math.min(world.width - 40, boar.x));
+    boar.y = Math.max(40, Math.min(world.height - 40, boar.y));
   }
 
-  /** Nightfall: wolves slip out of the dark treeline toward the player. */
-  spawnWolves(game, count) {
-    const p = game.player;
-    for (let i = 0; i < count; i++) {
-      const ang = this.rng.range(0, Math.PI * 2);
-      const d = 560 + this.rng.range(0, 160);
-      let x = clamp(p.x + Math.cos(ang) * d, 40, WORLD_W - 40);
-      let y = clamp(p.y + Math.sin(ang) * d, 40, WORLD_H - 40);
-      if (!this.world.isLand(x, y)) { x = p.x + Math.cos(ang) * 300; y = p.y + Math.sin(ang) * 300; }
-      this.list.push(new Creature('wolf', x, y, 2, 128, 9, 16));
-    }
-    if (count > 0) game.sound.howl();
-  }
-
-  update(dt, game) {
-    const p = game.player;
-    const night = game.sky.isNight;
-    for (const c of this.list) {
-      if (c.dead) continue;
-      c.flash = Math.max(0, c.flash - dt * 5);
-      c.biteT = Math.max(0, c.biteT - dt);
-      c.walkCycle += dt * 8;
-      const d2 = dist2(c.x, c.y, p.x, p.y);
-      const nearFire = game.structures.some((s) => s.kind === 'campfire' && dist2(c.x, c.y, s.x, s.y) < FIRE_RADIUS * FIRE_RADIUS);
-
-      if (c.kind === 'wolf') {
-        if (!night) { c.state = 'flee'; } // wolves melt away at dawn
-        else if (nearFire) { c.state = 'pace'; }
-        else if (d2 < 460 * 460) c.state = 'charge';
-        else c.state = 'stalk';
+  for (const wolf of creatures.wolves) {
+    if (wolf.flash > 0) wolf.flash -= dt;
+    wolf.stateTimer -= dt;
+    const d = dist(wolf, player);
+    const fireDist = fire && fire.lit ? dist(wolf, fire) : Infinity;
+    if (wolf.state === 'stalk') {
+      // Wolves pace at the edge of the firelight, waiting for an opening.
+      if (nearFire) {
+        const target = 170;
+        if (fireDist > target + 20) stepToward(wolf, fire.x, fire.y, 60, dt);
+        else if (fireDist < target - 20) stepAway(wolf, fire.x, fire.y, 60, dt);
+        else wolf.angle += 0.5 * dt;
+        wolf.x += Math.cos(wolf.angle + Math.PI / 2) * 40 * dt;
+        wolf.y += Math.sin(wolf.angle + Math.PI / 2) * 40 * dt;
+      } else if (d < 220 && !player.sleeping) {
+        wolf.state = 'hunt';
+        wolf.stateTimer = 6;
       } else {
-        // Boar: placid until crowded, then it charges; hurt boars run.
-        if (c.state !== 'flee') {
-          if (d2 < 74 * 74) c.state = 'charge';
-          else if (d2 > 190 * 190 && c.state === 'charge') c.state = 'wander';
+        stepToward(wolf, player.x, player.y, 42, dt);
+      }
+      if (wolf.stateTimer <= 0) wolf.stateTimer = 4;
+    } else if (wolf.state === 'hunt') {
+      stepToward(wolf, player.x, player.y, CREATURES.wolf.speed, dt);
+      if (d < CREATURES.wolf.radius + PLAYER.radius + 4) {
+        player.health -= CREATURES.wolf.damage;
+        events.push({ kind: 'hurt', damage: CREATURES.wolf.damage, by: 'wolf' });
+        wolf.state = 'stalk';
+        wolf.stateTimer = 4;
+        stepAway(wolf, player.x, player.y, 140, 0.5);
+      } else if (wolf.stateTimer <= 0) {
+        wolf.state = 'stalk';
+        wolf.stateTimer = 4;
+      }
+    }
+    wolf.x = Math.max(30, Math.min(world.width - 30, wolf.x));
+    wolf.y = Math.max(30, Math.min(world.height - 30, wolf.y));
+  }
+  return events;
+}
+
+// The player's swing: hurt every creature inside the swing arc. Returns the
+// creatures hit and any meat dropped by a kill.
+export function applySwing(world, creatures, player) {
+  const hits = [];
+  const drops = [];
+  const reach = PLAYER.swingReach;
+  const arc = PLAYER.swingArc;
+  const check = (list) => {
+    for (const c of list) {
+      const d = Math.hypot(c.x - player.x, c.y - player.y);
+      if (d > reach + c.radius) continue;
+      const ang = Math.atan2(c.y - player.y, c.x - player.x);
+      let diff = Math.abs(ang - player.facing);
+      if (diff > Math.PI) diff = Math.PI * 2 - diff;
+      if (diff > arc) continue;
+      c.hp -= player.hasAxe ? 2 : 1;
+      c.flash = 0.25;
+      hits.push(c);
+      if (c.hp <= 0) {
+        const def = CREATURES[c.kind];
+        drops.push({ item: 'meatRaw', amount: def.meat });
+        if (c.kind === 'boar') {
+          // A fresh boar wanders in from the treeline after a while.
+          const rng = creatures.rng;
+          creatures.boars.push({
+            kind: 'boar',
+            x: 80 + rng() * (world.width - 160),
+            y: 80 + rng() * (world.height - 160),
+            hp: CREATURES.boar.hp,
+            state: 'graze',
+            stateTimer: 4,
+            angle: rng() * Math.PI * 2,
+            flash: 0,
+          });
         }
       }
-
-      let vx = 0, vy = 0;
-      const speedMul = c.state === 'charge' ? 1.55 : c.state === 'flee' ? 1.5 : c.state === 'stalk' ? 0.9 : 0.45;
-      if (c.state === 'charge' || c.state === 'stalk') {
-        const a = Math.atan2(p.y - c.y, p.x - c.x);
-        vx = Math.cos(a); vy = Math.sin(a); c.face = a;
-      } else if (c.state === 'flee') {
-        const a = Math.atan2(c.y - p.y, c.x - p.x);
-        vx = Math.cos(a); vy = Math.sin(a); c.face = a;
-      } else if (c.state === 'pace') {
-        // Circle the firelight, looking for a way in.
-        const fire = game.structures.find((s) => s.kind === 'campfire');
-        if (fire) {
-          const a = Math.atan2(c.y - fire.y, c.x - fire.x) + dt * 0.7;
-          const targetX = fire.x + Math.cos(a) * (FIRE_RADIUS + 26);
-          const targetY = fire.y + Math.sin(a) * (FIRE_RADIUS + 26);
-          vx = targetX - c.x; vy = targetY - c.y;
-          const m = Math.hypot(vx, vy) || 1; vx /= m; vy /= m;
-          c.face = Math.atan2(p.y - c.y, p.x - c.x);
-        }
-      } else {
-        // Wander: pick a heading, amble, reconsider.
-        c.stateT -= dt;
-        if (c.stateT <= 0) { c.stateT = this.rng.range(1.5, 4); c.face = this.rng.range(0, Math.PI * 2); }
-        vx = Math.cos(c.face); vy = Math.sin(c.face);
-      }
-
-      const nx = c.x + vx * c.speed * speedMul * dt;
-      const ny = c.y + vy * c.speed * speedMul * dt;
-      if (this.world.isLand(nx, c.y)) c.x = nx;
-      if (this.world.isLand(c.x, ny)) c.y = ny;
-
-      // Teeth.
-      if (c.state === 'charge' && d2 < (c.r + p.r + 6) * (c.r + p.r + 6) && c.biteT <= 0) {
-        c.biteT = 0.9;
-        p.damage(c.damage, game);
-        game.toast(c.kind === 'wolf' ? 'The wolf tears at you!' : 'The boar gores you!');
-      }
     }
-    // Dawn removes the wolves that fled off; corpses fade.
-    this.list = this.list.filter((c) => !(c.kind === 'wolf' && !night && dist2(c.x, c.y, p.x, p.y) > 700 * 700));
+  };
+  check(creatures.boars);
+  check(creatures.wolves);
+  creatures.boars = creatures.boars.filter((b) => b.hp > 0);
+  creatures.wolves = creatures.wolves.filter((w) => w.hp > 0);
+  return { hits, drops };
+}
+
+export function threatNearby(creatures, player, maxDist = 320) {
+  let nearest = null;
+  let best = maxDist;
+  for (const c of [...creatures.boars, ...creatures.wolves]) {
+    const d = dist(c, player);
+    if (d < best) {
+      best = d;
+      nearest = c;
+    }
   }
+  return nearest;
 }

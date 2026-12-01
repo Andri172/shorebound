@@ -1,107 +1,107 @@
-// shots.js — stages the four screenshot scenes named in shots.json. Each one
-// sets the clock, the camp and the pack to a real moment of play — the first
-// morning with a fire and a lean-to already raised, a midday chop with a boar
-// closing in, a night with wolves at the firelight's edge, and the dawn the
-// signal pyre is lit — so the maker's screenshots are honest renders of the
-// game's own systems, taken with ?shot=<name>&seed=7.
+// Shorebound — staged screenshot scenes. When the page loads with
+// ?shot=<name>&seed=<n>, the game is set to a fixed, deterministic state for
+// that scene so the screenshots are real renders of the game's own code:
+// cover shows the survivor by the campfire at midday with a boar near; gather
+// shows wood being chopped; night shows the lean-to, the fire and wolves at
+// the edge of the light; signal shows the lit pyre and the rescue ship.
+// Nothing here fakes a render — it only plays the real game from a set state.
 
-import { DAY_SECONDS } from './config.js';
+import { SHOTS } from './config.js';
+import { buildWorld } from './world.js';
+import { createPlayer } from './player.js';
+import { createCreatures } from './creatures.js';
+import { createWeather } from './weather.js';
 
-function stockCamp(game) {
-  const s = game.world.spawn;
-  game.structures.push({ kind: 'campfire', x: s.x - 52, y: s.y - 30, t: 0 });
-  game.structures.push({ kind: 'leanTo', x: s.x + 66, y: s.y - 44, t: 0 });
-  game.player.x = s.x + 6;
-  game.player.y = s.y + 6;
-  game.player.face = -2.2;
+export function parseShotQuery(search) {
+  const params = new URLSearchParams(search);
+  const shot = params.get('shot');
+  const seed = Number(params.get('seed') ?? 7);
+  if (!shot || !SHOTS.includes(shot)) return null;
+  return { shot, seed: Number.isFinite(seed) ? seed : 7 };
 }
 
-function setMeters(game, health, hunger, thirst, warmth) {
-  const p = game.player;
-  p.health = health; p.hunger = hunger; p.thirst = thirst; p.warmth = warmth;
+// Set a fresh game object to one staged scene. The world is always built
+// from the same seed, so the island is identical in every shot.
+export function stageShot(game, name) {
+  const { world, player, creatures } = game;
+  if (name === 'cover') {
+    world.timeOfDay = 0.32; // bright midday
+    world.day = 1;
+    player.x = world.camp.x - 60;
+    player.y = world.camp.y + 40;
+    player.facing = 0.4;
+    player.wood = 9;
+    player.stone = 5;
+    player.fibre = 4;
+    player.pack[0].count = 3;
+    player.hasAxe = true;
+    world.fire = { x: world.camp.x, y: world.camp.y, lit: true };
+    world.leanto = { x: world.camp.x + 56, y: world.camp.y + 30 };
+    creatures.boars[0].x = player.x + 150;
+    creatures.boars[0].y = player.y - 30;
+    creatures.boars[0].state = 'charge';
+    game.started = true;
+  } else if (name === 'gather') {
+    world.timeOfDay = 0.24; // late morning
+    world.day = 1;
+    const pine = world.nodes.find((n) => n.kind === 'pine');
+    player.x = pine.x - 44;
+    player.y = pine.y + 8;
+    player.facing = 0;
+    player.hasAxe = true;
+    player.wood = 4;
+    player.stone = 2;
+    player.fibre = 3;
+    player.gatherTarget = pine;
+    player.gatherTimer = 0.35;
+    game.started = true;
+  } else if (name === 'night') {
+    world.timeOfDay = 0.78; // deep night
+    world.day = 2;
+    world.fire = { x: world.camp.x, y: world.camp.y, lit: true };
+    world.leanto = { x: world.camp.x + 56, y: world.camp.y + 30 };
+    player.x = world.camp.x - 30;
+    player.y = world.camp.y + 46;
+    player.facing = -0.6;
+    player.hasAxe = true;
+    player.wood = 12;
+    player.stone = 6;
+    player.fibre = 5;
+    player.warmth = 92;
+    player.pack[2].count = 2; // cooked boar in the pack
+    creatures.wolves = [
+      { kind: 'wolf', x: world.camp.x + 190, y: world.camp.y - 60, hp: 2, state: 'stalk', stateTimer: 5, angle: 2.4, flash: 0 },
+      { kind: 'wolf', x: world.camp.x - 180, y: world.camp.y - 90, hp: 2, state: 'stalk', stateTimer: 5, angle: -1.2, flash: 0 },
+      { kind: 'wolf', x: world.camp.x + 60, y: world.camp.y + 190, hp: 2, state: 'stalk', stateTimer: 5, angle: 0.4, flash: 0 },
+    ];
+    creatures.wolvesSpawnedTonight = true;
+    game.weather.rain = 0.55;
+    game.started = true;
+  } else if (name === 'signal') {
+    world.timeOfDay = 0.42; // golden afternoon
+    world.day = 3;
+    world.fire = { x: world.camp.x, y: world.camp.y, lit: true };
+    world.leanto = { x: world.camp.x + 56, y: world.camp.y + 30 };
+    world.pyre = { x: world.pyreSpot.x, y: world.pyreSpot.y, lit: true };
+    player.x = world.pyreSpot.x - 70;
+    player.y = world.pyreSpot.y + 30;
+    player.facing = 0.2;
+    player.hasAxe = true;
+    player.wood = 3;
+    player.stone = 1;
+    player.pack[2].count = 1;
+    game.shipTimer = 4.2;
+    game.started = true;
+  }
 }
 
-const SCENES = {
-  // The cover: day one, mid-morning — a camp already raised on the beach,
-  // the pack started, every meter and the road home on screen.
-  cover(game) {
-    stockCamp(game);
-    game.sky.time = DAY_SECONDS * 0.16;
-    const p = game.player;
-    p.inv.wood = 6; p.inv.stone = 2; p.inv.fiber = 3; p.inv.berry = 4;
-    setMeters(game, 100, 88, 84, 100);
-    game.score = 350;
-    game.toast('Day 1. Fire lit, lean-to raised. Now — a signal.');
-  },
-
-  // Midday in the pines: one swing from timber, axe in hand, and a boar
-  // deciding whether the castaway is worth charging.
-  gather(game) {
-    game.sky.time = DAY_SECONDS * 0.30;
-    const p = game.player;
-    const pine = game.world.nodes.find((n) => n.kind === 'pine');
-    p.x = pine.x - 34; p.y = pine.y + 16;
-    p.face = Math.atan2(pine.y - p.y, pine.x - p.x);
-    pine.hits = 2;
-    p.hasAxe = true;
-    p.inv.wood = 7; p.inv.stone = 3; p.inv.fiber = 2; p.inv.berry = 2; p.inv.rawMeat = 1;
-    setMeters(game, 96, 64, 58, 100);
-    p.swingAnim = 0.8;
-    game.floaters.push({ x: p.x + 16, y: p.y - 40, text: '+3 Wood', color: '#ffe9a8', t: 0.3 });
-    const boar = game.creatures.list.find((c) => c.kind === 'boar');
-    if (boar) { boar.x = p.x + 218; boar.y = p.y - 118; boar.face = Math.atan2(p.y - boar.y, p.x - boar.x); boar.state = 'wander'; boar.stateT = 99; }
-    game.toast('Something in the trees is watching you work.');
-  },
-
-  // Night two: the fire is a small country of light, and the wolves are
-  // citizens of everything outside it.
-  night(game) {
-    stockCamp(game);
-    game.sky.day = 2;
-    game.sky.time = DAY_SECONDS * 0.78;
-    game.wolvesNight = 2;
-    const p = game.player;
-    p.x = game.world.spawn.x - 16;
-    p.y = game.world.spawn.y - 6;
-    p.face = 2.6;
-    p.inv.wood = 9; p.inv.stone = 1; p.inv.fiber = 2; p.inv.berry = 1; p.inv.rawMeat = 1; p.inv.cookedMeat = 1;
-    setMeters(game, 88, 52, 60, 46);
-    game.creatures.spawnWolves(game, 2);
-    const wolves = game.creatures.list.filter((c) => c.kind === 'wolf');
-    if (wolves[0]) { wolves[0].x = p.x - 190; wolves[0].y = p.y - 90; wolves[0].state = 'pace'; }
-    if (wolves[1]) { wolves[1].x = p.x + 250; wolves[1].y = p.y + 120; wolves[1].state = 'stalk'; }
-    game.toast('Night 2. The wolves keep to the edge of the light.');
-  },
-
-  // Dawn of day five: the pyre lit, the smoke going up straight, and a sail
-  // on the horizon answering it.
-  signal(game) {
-    game.sky.day = 5;
-    game.sky.time = DAY_SECONDS * 0.045;
-    const s = game.world.spawn;
-    game.structures.push({ kind: 'campfire', x: s.x - 120, y: s.y - 60, t: 0 });
-    game.structures.push({ kind: 'leanTo', x: s.x - 190, y: s.y - 84, t: 0 });
-    // The pyre stands on open sand by the water, as the build rules demand:
-    // walk south from the camp until the beach check says yes.
-    let pyreSpot = { x: s.x + 90, y: s.y + 26 };
-    for (let y = s.y; y < s.y + 320; y += 8) {
-      if (game.world.isBeach(s.x + 60, y)) { pyreSpot = { x: s.x + 60, y }; break; }
-    }
-    game.structures.push({ kind: 'pyre', x: pyreSpot.x, y: pyreSpot.y, t: 0 });
-    const p = game.player;
-    p.x = pyreSpot.x - 58; p.y = pyreSpot.y + 8;
-    p.face = 0.5;
-    p.hasAxe = true; p.hasWaterskin = true; p.skinFilled = true;
-    p.inv.wood = 3; p.inv.stone = 1; p.inv.berry = 2; p.inv.cookedMeat = 1;
-    setMeters(game, 92, 70, 76, 88);
-    game.pyreLit = true;
-    game.rescueT = 999;
-    game.score = 4650;
-    game.toast('The signal is lit. Hold on — help is coming.');
-  },
-};
-
-export function stageShotScene(game, name) {
-  const scene = SCENES[name];
-  if (scene) scene(game);
+// Build a fresh game set to one staged scene (used by the smoke test too).
+export function buildStagedGame(name, seed = 7) {
+  const world = buildWorld(seed);
+  const player = createPlayer(world);
+  const creatures = createCreatures(world);
+  const weather = createWeather(seed);
+  const game = { world, player, creatures, weather, started: false, buildOpen: false, shipTimer: 0, hurtFlash: 0, nearestThreat: null };
+  stageShot(game, name);
+  return game;
 }

@@ -1,134 +1,155 @@
-// world.js — grows the island from a seed: a sand ring around grass and
-// forest, a fresh-water pond, and every harvestable node the player lives on
-// (pines and palms to chop, berry bushes, grass tufts for fibre, rock piles,
-// driftwood on the tide line). Nodes carry charges and regrow at dawn, so the
-// island can feed a careful player forever but never all at once.
+// Shorebound — the island. Generates the whole world from a seed: a height
+// field that carves sand, grass and forest, a pond, and every gatherable node
+// placed so nothing overlaps the camp clearing or the beach. Pure data — no
+// canvas, no DOM — so the world can be built and tested anywhere.
 
-import { WORLD_W, WORLD_H } from './config.js';
-import { makeRng, dist2 } from './random.js';
+import { WORLD } from './config.js';
+import { makeNoise, makeRng, range } from './random.js';
 
-export const TILE = 64;
+// Node kinds the player can gather from. Each carries what it yields and how
+// many hits it takes before it is spent.
+export const NODE_KINDS = {
+  pine: { yield: 'wood', amount: 2, hits: 3, label: 'Pine' },
+  palm: { yield: 'wood', amount: 2, hits: 2, label: 'Palm' },
+  berry: { yield: 'berries', amount: 3, hits: 1, label: 'Berry Bush' },
+  fibre: { yield: 'fibre', amount: 2, hits: 1, label: 'Fibre Grass' },
+  stone: { yield: 'stone', amount: 2, hits: 2, label: 'Stone' },
+};
 
-// Terrain kinds, painted per tile.
-export const T_WATER = 0, T_SAND = 1, T_GRASS = 2, T_FOREST = 3, T_POND = 4;
+export function buildWorld(seed) {
+  const rng = makeRng(seed);
+  const noise = makeNoise(seed);
+  const { width, height } = WORLD;
 
-export class World {
-  constructor(seed) {
-    this.seed = seed;
-    const rng = makeRng(seed);
-    this.cols = Math.ceil(WORLD_W / TILE);
-    this.rows = Math.ceil(WORLD_H / TILE);
-    this.tiles = new Uint8Array(this.cols * this.rows);
-    this.growTerrain(rng);
-    this.nodes = [];
-    this.scatterNodes(rng);
-    this.decor = [];
-    this.scatterDecor(rng);
+  // The pond sits in the island's north-west quarter; the camp clearing and
+  // the beach pyre spot sit on the south shore.
+  const pond = { x: width * 0.3, y: height * 0.26, rx: 150, ry: 95 };
+  const camp = { x: width * 0.52, y: height * 0.72 };
+  const pyreSpot = { x: width * 0.82, y: height * 0.9 };
+
+  const nodes = [];
+  function farFromCamp(x, y, min) {
+    const dx = x - camp.x;
+    const dy = y - camp.y;
+    return Math.hypot(dx, dy) > min;
+  }
+  function inPond(x, y) {
+    const dx = (x - pond.x) / pond.rx;
+    const dy = (y - pond.y) / pond.ry;
+    return dx * dx + dy * dy < 1.15;
+  }
+  function onLand(x, y) {
+    const edge = Math.min(x, width - x, y, height - y);
+    if (edge < 60) return false; // the surf line
+    return !inPond(x, y);
   }
 
-  tileAt(tx, ty) {
-    if (tx < 0 || ty < 0 || tx >= this.cols || ty >= this.rows) return T_WATER;
-    return this.tiles[ty * this.cols + tx];
-  }
-  terrainAt(x, y) { return this.tileAt(Math.floor(x / TILE), Math.floor(y / TILE)); }
-  isLand(x, y) { const t = this.terrainAt(x, y); return t === T_SAND || t === T_GRASS || t === T_FOREST; }
-  isPond(x, y) { return this.terrainAt(x, y) === T_POND; }
-  /** True when the point is on sand close to water — where the pyre belongs. */
-  isBeach(x, y) {
-    if (this.terrainAt(x, y) !== T_SAND) return false;
-    for (let r = 1; r <= 2; r++) {
-      for (const [dx, dy] of [[r, 0], [-r, 0], [0, r], [0, -r]]) {
-        if (this.tileAt(Math.floor(x / TILE) + dx, Math.floor(y / TILE) + dy) === T_WATER) return true;
-      }
+  const scatter = (kind, count, minCampDist) => {
+    let placed = 0;
+    let tries = 0;
+    while (placed < count && tries < count * 40) {
+      tries++;
+      const x = 70 + rng() * (width - 140);
+      const y = 70 + rng() * (height - 140);
+      if (!onLand(x, y)) continue;
+      if (!farFromCamp(x, y, minCampDist)) continue;
+      if (nodes.some((n) => Math.hypot(n.x - x, n.y - y) < 42)) continue;
+      const def = NODE_KINDS[kind];
+      nodes.push({
+        id: nodes.length,
+        kind,
+        x,
+        y,
+        hitsLeft: def.hits,
+        maxHits: def.hits,
+        sway: rng() * Math.PI * 2,
+      });
+      placed++;
     }
-    return false;
+  };
+
+  scatter('pine', 26, 130);
+  scatter('palm', 10, 130);
+  scatter('berry', 14, 110);
+  scatter('fibre', 18, 100);
+  scatter('stone', 14, 110);
+
+  // A few decorative rocks and tufts that are not gatherable.
+  const decor = [];
+  for (let i = 0; i < 40; i++) {
+    const x = 60 + rng() * (width - 120);
+    const y = 60 + rng() * (height - 120);
+    if (!onLand(x, y) || !farFromCamp(x, y, 90)) continue;
+    decor.push({ x, y, kind: rng() < 0.5 ? 'rock' : 'tuft', size: 4 + rng() * 7 });
   }
 
-  growTerrain(rng) {
-    const cx = WORLD_W / 2, cy = WORLD_H / 2;
-    // A blobby island: distance from centre, wobbled by a few sine waves.
-    const wob = [rng.range(0, 6.28), rng.range(0, 6.28), rng.range(0, 6.28)];
-    for (let ty = 0; ty < this.rows; ty++) {
-      for (let tx = 0; tx < this.cols; tx++) {
-        const x = tx * TILE + TILE / 2, y = ty * TILE + TILE / 2;
-        const dx = (x - cx) / (WORLD_W * 0.46), dy = (y - cy) / (WORLD_H * 0.46);
-        let d = Math.sqrt(dx * dx + dy * dy);
-        d += 0.10 * Math.sin(Math.atan2(dy, dx) * 3 + wob[0])
-           + 0.07 * Math.sin(Math.atan2(dy, dx) * 5 + wob[1])
-           + 0.05 * Math.sin(x * 0.004 + wob[2]);
-        let t = T_WATER;
-        if (d < 0.86) t = T_SAND;
-        if (d < 0.74) t = T_GRASS;
-        if (d < 0.52) t = T_FOREST;
-        this.tiles[ty * this.cols + tx] = t;
-      }
-    }
-    // Carve the pond into the grass on one side of the island.
-    this.pond = { x: cx + WORLD_W * 0.21, y: cy - WORLD_H * 0.16, r: 118 };
-    for (let ty = 0; ty < this.rows; ty++) {
-      for (let tx = 0; tx < this.cols; tx++) {
-        const x = tx * TILE + TILE / 2, y = ty * TILE + TILE / 2;
-        if (dist2(x, y, this.pond.x, this.pond.y) < this.pond.r * this.pond.r) {
-          if (this.tiles[ty * this.cols + tx] !== T_WATER) this.tiles[ty * this.cols + tx] = T_POND;
-        }
-      }
-    }
-    // The castaway washes up on the south beach.
-    this.spawn = { x: cx, y: cy + WORLD_H * 0.335 };
-  }
+  return {
+    seed,
+    width,
+    height,
+    pond,
+    camp,
+    pyreSpot,
+    nodes,
+    decor,
+    // Structures the player builds; null until built.
+    fire: null, // { x, y, lit }
+    leanto: null, // { x, y }
+    pyre: null, // { x, y, lit }
+    timeOfDay: 0.08, // 0..1, 0 = dawn, 0.5 = dusk
+    day: 1,
+    noise,
+    rngState: range(rng, 0, 999999),
+  };
+}
 
-  addNode(kind, x, y, charges) {
-    this.nodes.push({ kind, x, y, charges, maxCharges: charges, hits: 0, sway: Math.random() * 6.28 });
-  }
+// Height at a point: 0 at the surf, rising inland. Used for shading and for
+// keeping the player on the island.
+export function heightAt(world, x, y) {
+  const nx = x / world.width;
+  const ny = y / world.height;
+  const edge = Math.min(nx, 1 - nx, ny, 1 - ny);
+  const base = Math.min(1, edge / 0.12);
+  return base * (0.55 + 0.45 * world.noise(nx, ny));
+}
 
-  scatterNodes(rng) {
-    const place = (kind, count, terrainWanted, charges, minGap = 54) => {
-      let placed = 0, guard = 0;
-      while (placed < count && guard++ < count * 60) {
-        const x = rng.range(70, WORLD_W - 70), y = rng.range(70, WORLD_H - 70);
-        if (!terrainWanted.includes(this.terrainAt(x, y))) continue;
-        if (dist2(x, y, this.spawn.x, this.spawn.y) < 90 * 90) continue;
-        if (this.nodes.some((n) => dist2(x, y, n.x, n.y) < minGap * minGap)) continue;
-        this.addNode(kind, x, y, charges);
-        placed++;
-      }
-    };
-    place('pine', 46, [T_FOREST, T_GRASS], 3, 66);
-    place('palm', 20, [T_SAND, T_GRASS], 3, 66);
-    place('bush', 26, [T_GRASS, T_FOREST], 3, 60);
-    place('grass', 40, [T_GRASS, T_FOREST, T_SAND], 2, 44);
-    place('rock', 16, [T_GRASS, T_FOREST, T_SAND], 3, 70);
-    // Driftwood washes up on the tide line: sand only, near the spawn beach.
-    place('driftwood', 12, [T_SAND], 1, 50);
-  }
+export function isWater(world, x, y) {
+  if (heightAt(world, x, y) < 0.12) return true;
+  const dx = (x - world.pond.x) / world.pond.rx;
+  const dy = (y - world.pond.y) / world.pond.ry;
+  return dx * dx + dy * dy < 1;
+}
 
-  scatterDecor(rng) {
-    // Pure set dressing: pebbles, shells, flowers, tuft shadows.
-    for (let i = 0; i < 260; i++) {
-      const x = rng.range(20, WORLD_W - 20), y = rng.range(20, WORLD_H - 20);
-      const t = this.terrainAt(x, y);
-      if (t === T_WATER || t === T_POND) continue;
-      this.decor.push({ x, y, kind: rng.pick(['pebble', 'shell', 'flower', 'tuft']), r: rng.range(2, 5), rot: rng.range(0, 6.28) });
+export function nearestNode(world, x, y, maxDist) {
+  let best = null;
+  let bestDist = maxDist;
+  for (const node of world.nodes) {
+    if (node.hitsLeft <= 0) continue;
+    const d = Math.hypot(node.x - x, node.y - y);
+    if (d < bestDist) {
+      best = node;
+      bestDist = d;
     }
   }
+  return best;
+}
 
-  /** The nearest live node of any kind within range of a point, or null. */
-  nearestNode(x, y, range) {
-    let best = null, bestD = range * range;
-    for (const n of this.nodes) {
-      if (n.charges <= 0) continue;
-      const d = dist2(x, y, n.x, n.y);
-      if (d < bestD) { bestD = d; best = n; }
-    }
-    return best;
+// One gather hit on a node. Returns what was collected, or null when the
+// node is spent. The node is removed from the world when its hits run out.
+export function hitNode(world, node, hasAxe) {
+  if (node.hitsLeft <= 0) return null;
+  node.hitsLeft--;
+  const def = NODE_KINDS[node.kind];
+  const amount = def.amount * (hasAxe && def.yield === 'wood' ? 2 : 1);
+  if (node.hitsLeft <= 0) {
+    world.nodes = world.nodes.filter((n) => n !== node);
   }
+  return { item: def.yield, amount, spent: node.hitsLeft <= 0 };
+}
 
-  /** Dawn renewal: bushes fruit again, tufts regrow, felled trees stay down a day. */
-  regrow() {
-    for (const n of this.nodes) {
-      if (n.kind === 'bush' || n.kind === 'grass') n.charges = n.maxCharges;
-      else if ((n.kind === 'pine' || n.kind === 'palm') && n.charges === 0 && Math.random() < 0.4) n.charges = n.maxCharges;
-      n.hits = 0;
-    }
-  }
+// Is the point close enough to drink from the pond?
+export function nearPond(world, x, y) {
+  const dx = (x - world.pond.x) / (world.pond.rx + 30);
+  const dy = (y - world.pond.y) / (world.pond.ry + 30);
+  return dx * dx + dy * dy < 1;
 }

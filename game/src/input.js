@@ -1,35 +1,70 @@
-// input.js — keyboard state for the game: which keys are held (for movement)
-// and which were pressed this frame (for one-shot actions like gathering,
-// eating and building). The main loop polls it; nothing else touches the DOM.
+// Shorebound — input. Keyboard and mouse, nothing else. Tracks held keys,
+// turns them into a movement vector each frame, and fires one-shot actions
+// (gather, swing, build menu, eat, drink) through callbacks main.js owns.
 
-export class Input {
-  constructor() {
-    this.held = new Set();
-    this.pressed = new Set();
-    this.anyKey = false;
-    window.addEventListener('keydown', (e) => {
-      if (['ArrowUp', 'ArrowDown', 'ArrowLeft', 'ArrowRight', 'Space'].includes(e.code)) e.preventDefault();
-      if (!e.repeat) { this.pressed.add(e.code); this.anyKey = true; }
-      this.held.add(e.code);
-    });
-    window.addEventListener('keyup', (e) => { this.held.delete(e.code); });
-    window.addEventListener('blur', () => { this.held.clear(); });
+export function createInput(canvas) {
+  const keys = new Set();
+  const handlers = {};
+  let mouse = { x: 0, y: 0, down: false };
+
+  function onKeyDown(event) {
+    const key = event.key.toLowerCase();
+    if (['arrowup', 'arrowdown', 'arrowleft', 'arrowright', ' '].includes(key)) {
+      event.preventDefault();
+    }
+    if (event.repeat) return;
+    keys.add(key);
+    if (handlers[key]) handlers[key]();
+  }
+  function onKeyUp(event) {
+    keys.delete(event.key.toLowerCase());
+  }
+  function onMouseMove(event) {
+    const rect = canvas.getBoundingClientRect();
+    mouse.x = event.clientX - rect.left;
+    mouse.y = event.clientY - rect.top;
+  }
+  function onMouseDown(event) {
+    onMouseMove(event);
+    mouse.down = true;
+    if (handlers.click) handlers.click(mouse.x, mouse.y, event.button);
+  }
+  function onMouseUp() {
+    mouse.down = false;
   }
 
-  /** Call at the end of each frame so a press reads once. */
-  endFrame() { this.pressed.clear(); this.anyKey = false; }
+  window.addEventListener('keydown', onKeyDown);
+  window.addEventListener('keyup', onKeyUp);
+  canvas.addEventListener('mousemove', onMouseMove);
+  canvas.addEventListener('mousedown', onMouseDown);
+  window.addEventListener('mouseup', onMouseUp);
 
-  down(...codes) { return codes.some((c) => this.held.has(c)); }
-  hit(...codes) { return codes.some((c) => this.pressed.has(c)); }
-
-  /** Movement as a normalised x/y pair from WASD or the arrow keys. */
-  axis() {
-    let x = 0, y = 0;
-    if (this.down('KeyA', 'ArrowLeft')) x -= 1;
-    if (this.down('KeyD', 'ArrowRight')) x += 1;
-    if (this.down('KeyW', 'ArrowUp')) y -= 1;
-    if (this.down('KeyS', 'ArrowDown')) y += 1;
-    if (x !== 0 && y !== 0) { x *= Math.SQRT1_2; y *= Math.SQRT1_2; }
-    return { x, y };
-  }
+  return {
+    // A unit movement vector from WASD or the arrow keys.
+    moveVector() {
+      let x = 0;
+      let y = 0;
+      if (keys.has('a') || keys.has('arrowleft')) x -= 1;
+      if (keys.has('d') || keys.has('arrowright')) x += 1;
+      if (keys.has('w') || keys.has('arrowup')) y -= 1;
+      if (keys.has('s') || keys.has('arrowdown')) y += 1;
+      return { x, y };
+    },
+    running() {
+      return keys.has('shift');
+    },
+    on(key, fn) {
+      handlers[key.toLowerCase()] = fn;
+    },
+    mouse() {
+      return mouse;
+    },
+    detach() {
+      window.removeEventListener('keydown', onKeyDown);
+      window.removeEventListener('keyup', onKeyUp);
+      canvas.removeEventListener('mousemove', onMouseMove);
+      canvas.removeEventListener('mousedown', onMouseDown);
+      window.removeEventListener('mouseup', onMouseUp);
+    },
+  };
 }

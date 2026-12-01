@@ -1,74 +1,69 @@
-// weather.js — the island's clock and sky. One cycle is a day: dawn, day,
-// dusk, night. Each new day rolls its own weather; rain soaks warmth away and
-// shrinks the fire, clear days are for ranging far. The main loop asks this
-// for the light level, the phase name and whether it is night.
+// Shorebound — weather and the sky. Rain arrives in slow fronts, drifts with
+// the wind, and soaks the player unless they are by the fire or under the
+// lean-to. Also owns the sun and moon positions the renderer draws.
 
-import { DAY_SECONDS, DAWN_END, DUSK_START, NIGHT_START, NIGHT_END } from './config.js';
 import { makeRng } from './random.js';
 
-export const PHASES = { DAWN: 'Dawn', DAY: 'Day', DUSK: 'Dusk', NIGHT: 'Night' };
+export function createWeather(seed) {
+  const rng = makeRng(`weather-${seed}`);
+  return {
+    rain: 0, // 0 = dry, 1 = downpour
+    rainTarget: 0,
+    wind: 0.4 + rng() * 0.6,
+    windDir: rng() * Math.PI * 2,
+    drops: [],
+    changeTimer: 18 + rng() * 20,
+    rng,
+  };
+}
 
-export class Sky {
-  constructor(seed) {
-    this.rng = makeRng(seed ^ 0x9e3779b9);
-    this.time = DAY_SECONDS * 0.10; // wake mid-morning on day 1
-    this.day = 1;
-    this.weather = 'Clear';
-    this.justDawned = false;
+// Advance the weather. Rain fronts build and break over tens of seconds.
+export function tickWeather(weather, dt) {
+  weather.changeTimer -= dt;
+  if (weather.changeTimer <= 0) {
+    weather.changeTimer = 16 + weather.rng() * 26;
+    weather.rainTarget = weather.rng() < 0.38 ? 0.35 + weather.rng() * 0.65 : 0;
+    weather.wind = 0.2 + weather.rng() * 0.9;
+    weather.windDir += (weather.rng() - 0.5) * 1.2;
   }
+  const rate = weather.rainTarget > weather.rain ? 0.05 : 0.03;
+  weather.rain += Math.sign(weather.rainTarget - weather.rain) * rate * dt;
+  weather.rain = Math.max(0, Math.min(1, weather.rain));
 
-  /** 0..1 through the current day. */
-  get cycle() { return this.time / DAY_SECONDS; }
-
-  get phase() {
-    const c = this.cycle;
-    if (c < DAWN_END) return PHASES.DAWN;
-    if (c < DUSK_START) return PHASES.DAY;
-    if (c < NIGHT_START) return PHASES.DUSK;
-    if (c < NIGHT_END) return PHASES.NIGHT;
-    return PHASES.DAWN;
+  // Keep a field of falling drops around the camera, recycled as they land.
+  const want = Math.floor(weather.rain * 90);
+  while (weather.drops.length < want) {
+    weather.drops.push({
+      x: weather.rng() * 1100 - 70,
+      y: -20 - weather.rng() * 60,
+      speed: 520 + weather.rng() * 260,
+    });
   }
-
-  get isNight() { return this.phase === PHASES.NIGHT; }
-  get isDark() { const c = this.cycle; return c >= NIGHT_START - 0.03 || c < DAWN_END - 0.02; }
-
-  /** 0 = full daylight, 1 = deepest night; smooth through dawn and dusk. */
-  darkness() {
-    const c = this.cycle;
-    if (c < DAWN_END) return 1 - (c / DAWN_END) * 0.85 - 0.15 + 0.15 * (1 - c / DAWN_END);
-    if (c < DUSK_START) return 0;
-    if (c < NIGHT_START) return (c - DUSK_START) / (NIGHT_START - DUSK_START);
-    if (c < NIGHT_END) return 1;
-    return 1 - (c - NIGHT_END) / (1 - NIGHT_END);
-  }
-
-  rollWeather() {
-    if (this.day === 1) { this.weather = 'Clear'; return; }
-    const roll = this.rng.next();
-    this.weather = roll < 0.34 ? 'Rain' : roll < 0.55 ? 'Breeze' : 'Clear';
-  }
-
-  /** Advance the clock; returns true on the frame a new day begins. */
-  update(dt) {
-    this.justDawned = false;
-    this.time += dt;
-    if (this.time >= DAY_SECONDS) {
-      this.time -= DAY_SECONDS;
-      this.day += 1;
-      this.rollWeather();
-      this.justDawned = true;
-      return true;
+  while (weather.drops.length > want) weather.drops.pop();
+  for (const drop of weather.drops) {
+    drop.y += drop.speed * dt;
+    drop.x += Math.cos(weather.windDir) * weather.wind * 90 * dt;
+    if (drop.y > 640) {
+      drop.y = -20;
+      drop.x = weather.rng() * 1100 - 70;
     }
-    return false;
   }
+}
 
-  /** Sleeping in the lean-to: skip what is left of the night. */
-  sleepToDawn() {
-    if (!this.isNight) return false;
-    this.time = DAY_SECONDS * NIGHT_END + 1;
-    return true;
-  }
+export function isRaining(weather) {
+  return weather.rain > 0.25;
+}
 
-  /** "Day 3 · Dusk" for the HUD. */
-  label() { return `Day ${this.day} · ${this.phase}`; }
+// Sun height above the horizon, -1 at midnight to 1 at noon.
+export function sunHeight(world) {
+  return Math.cos(world.timeOfDay * Math.PI * 2 - Math.PI * 0.1);
+}
+
+// Where the sun or moon sits on the sky strip the renderer draws.
+export function skyBody(world) {
+  const night = world.timeOfDay > 0.55 || world.timeOfDay < 0.06;
+  const progress = night
+    ? (world.timeOfDay > 0.55 ? (world.timeOfDay - 0.55) / 0.51 : (world.timeOfDay + 0.45) / 0.51)
+    : (world.timeOfDay - 0.06) / 0.49;
+  return { kind: night ? 'moon' : 'sun', x: 0.08 + 0.84 * progress, y: 0.62 - 0.42 * Math.sin(progress * Math.PI) };
 }

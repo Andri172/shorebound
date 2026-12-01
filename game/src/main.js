@@ -1,192 +1,230 @@
-// main.js — Shorebound's conductor. It owns the game state (title, playing,
-// paused, build menu, over, won), runs the fixed-step loop, routes input to
-// the player, advances the sky, spawns the night's wolves, and ties the
-// systems together: dawn regrows the island, sleep skips the dark, and a lit
-// pyre calls the rescue ship. Rendering reads this state; it never writes it.
+// Shorebound — the game loop. Wires input, world, creatures, weather, audio
+// and the renderer together, and owns the frame: move, gather, fight, sleep,
+// rescue. The page loads this module from game/index.html.
 
-import { DAY_SECONDS, RECIPES, SCORE_PER_DAY, PYRE_SMOKE_SECONDS } from './config.js';
-import { World } from './world.js';
-import { Sky } from './weather.js';
-import { Player } from './player.js';
-import { CreaturePack } from './creatures.js';
-import { Input } from './input.js';
-import { SoundKit } from './audio.js';
-import { Renderer } from './render.js';
-import { makeRng } from './random.js';
-import { stageShotScene } from './shots.js';
+import { WORLD } from './config.js';
+import { buildWorld, isWater } from './world.js';
+import { createPlayer, tickSurvival, movePlayer, startGather, updateGather, swing, craft, build, eatSlot, drink, interact, wakeUp, updateRescue, isNight } from './player.js';
+import { createCreatures, tickCreatures, applySwing, threatNearby } from './creatures.js';
+import { createWeather, tickWeather, isRaining } from './weather.js';
+import { createRenderer, followPlayer, drawFrame } from './render.js';
+import { createInput } from './input.js';
+import { ensureAudio, sfx, startFireCrackle, stopFireCrackle } from './audio.js';
+import { parseShotQuery, stageShot } from './shots.js';
 
-const BUILD_ORDER = ['campfire', 'leanTo', 'waterskin', 'stoneAxe', 'pyre'];
+const canvas = document.getElementById('game');
+const renderer = createRenderer(canvas);
 
-export class Game {
-  constructor(seed = 7) {
-    this.world = new World(seed);
-    this.sky = new Sky(seed);
-    this.player = new Player(this.world);
-    this.creatures = new CreaturePack(this.world, makeRng(seed ^ 0x51ab));
-    this.sound = new SoundKit();
-    this.input = new Input();
-    this.renderer = new Renderer(document.getElementById('game'));
-    this.structures = [];
-    this.floaters = [];
-    this.toasts = [];
-    this.state = 'title';
-    this.time = 0;
-    this.score = 0;
-    this.pyreLit = false;
-    this.rescueT = 0;
-    this.wolvesNight = -1; // the day number whose wolves have already come
-    this.won = false;
-  }
+export function newGame(seed = WORLD.seed) {
+  const world = buildWorld(seed);
+  const player = createPlayer(world);
+  const creatures = createCreatures(world);
+  const weather = createWeather(seed);
+  return {
+    world,
+    player,
+    creatures,
+    weather,
+    seed,
+    started: false,
+    buildOpen: false,
+    shipTimer: 0,
+    hurtFlash: 0,
+    nearestThreat: null,
+    sleepUntil: 0,
+  };
+}
 
-  toast(text) {
-    this.toasts.push({ text, t: 0, alpha: 1 });
-    if (this.toasts.length > 3) this.toasts.shift();
-  }
+const game = newGame();
+const input = createInput(canvas);
 
-  start() {
-    if (this.state !== 'title') return;
-    this.state = 'playing';
-    this.sound.unlock();
-    this.toast('Day 1. The tide left you, and not much else. Gather before dark.');
-  }
-
-  sleepThroughNight() {
-    if (!this.sky.sleepToDawn()) return;
-    const p = this.player;
-    p.hunger = Math.max(0, p.hunger - 12);
-    p.thirst = Math.max(0, p.thirst - 12);
-    p.health = Math.min(100, p.health + 15);
-    p.warmth = 92;
-    this.wolvesNight = this.sky.day; // the pack will not come twice
-    this.toast('You sleep under the lean-to and wake with the light.');
-  }
-
-  lightPyre() {
-    if (this.pyreLit) return;
-    this.pyreLit = true;
-    this.rescueT = PYRE_SMOKE_SECONDS;
-    this.score += 500;
-    this.sound.win();
-    this.toast('The pyre catches! Smoke climbs into the morning sky…');
-  }
-
-  onDawn() {
-    this.world.regrow();
-    this.score += SCORE_PER_DAY;
-    // Restock the boars the island lost.
-    const alive = this.creatures.list.filter((c) => c.kind === 'boar' && !c.dead).length;
-    for (let i = alive; i < 7; i++) {
-      const spot = this.creatures.findSpot(this.world, this.creatures.rng, 260);
-      if (spot) {
-        const boar = this.creatures.list.find((c) => c.kind === 'boar' && c.dead);
-        if (boar) { Object.assign(boar, { x: spot.x, y: spot.y, hp: boar.maxHp, dead: false, state: 'wander' }); }
-      }
-    }
-    this.toast(this.sky.weather === 'Rain' ? `Day ${this.sky.day}. Rain. The fire will struggle; so will you.` : `Day ${this.sky.day}. ${this.sky.weather}. The island provides — barely.`);
-    if (this.sky.weather === 'Rain') this.sound.thunder();
-  }
-
-  update(dt) {
-    this.time += dt;
-    for (const f of this.floaters) f.t += dt / 1.1;
-    this.floaters = this.floaters.filter((f) => f.t < 1);
-    for (const t of this.toasts) { t.t += dt; t.alpha = t.t > 2.6 ? Math.max(0, 1 - (t.t - 2.6) / 0.8) : 1; }
-    this.toasts = this.toasts.filter((t) => t.alpha > 0);
-    for (const s of this.structures) s.t += dt;
-
-    if (this.state !== 'playing') return;
-    const p = this.player;
-
-    if (this.sky.update(dt)) this.onDawn();
-    // Nightfall brings the pack, worse every night.
-    if (this.sky.isNight && this.wolvesNight !== this.sky.day) {
-      this.wolvesNight = this.sky.day;
-      const count = this.sky.day <= 1 ? 0 : Math.min(3, this.sky.day - 1);
-      if (count > 0) {
-        this.creatures.spawnWolves(this, count);
-        this.toast('Wolves are moving in the dark. Stay by the fire.');
-      }
-    }
-
-    p.move(dt, this.input.axis(), this.world);
-    p.updateMeters(dt, this.sky, this.world, this);
-    this.creatures.update(dt, this);
-    this.sound.setFireLevel(p.nearFire ? 1 : 0);
-
-    if (p.dead && this.state === 'playing') {
-      this.state = 'over';
-      this.sound.lose();
-      this.sound.setFireLevel(0);
-    }
-    if (this.pyreLit && !this.won) {
-      this.rescueT -= dt;
-      if (this.rescueT <= 0) {
-        this.won = true;
-        this.state = 'won';
-        this.score += this.sky.day * 100;
-      }
+function blocked(x, y) {
+  if (x < 24 || x > game.world.width - 24 || y < 24 || y > game.world.height - 24) return true;
+  if (isWater(game.world, x, y)) return true;
+  for (const node of game.world.nodes) {
+    if (node.kind === 'pine' || node.kind === 'palm') {
+      if (Math.hypot(node.x - x, node.y - y) < 20) return true;
     }
   }
+  return false;
+}
 
-  handleInput() {
-    const inp = this.input;
-    if (this.state === 'title') {
-      if (inp.hit('Enter') || inp.hit('Space')) this.start();
-      return;
+function nearFire() {
+  const f = game.world.fire;
+  return !!f && f.lit && Math.hypot(game.player.x - f.x, game.player.y - f.y) < 150;
+}
+
+function inLeanto() {
+  const l = game.world.leanto;
+  return !!l && Math.hypot(game.player.x - l.x, game.player.y - l.y) < 56;
+}
+
+function doSwing() {
+  if (!game.started || game.player.sleeping) return;
+  if (!swing(game.player)) return;
+  ensureAudio();
+  sfx.swing();
+  const { hits, drops } = applySwing(game.world, game.creatures, game.player);
+  if (hits.length > 0) {
+    sfx.hit();
+    renderer.shake = 0.5;
+    for (const drop of drops) {
+      game.player.pack.find((s) => s.item === drop.item).count += drop.amount;
+      game.player.message = `+${drop.amount} raw boar — cook it at the fire.`;
+      game.player.messageTimer = 3;
     }
-    if (this.state === 'over' || this.state === 'won') {
-      if (inp.hit('KeyR')) window.location.reload();
-      return;
-    }
-    if (inp.hit('KeyM')) { this.sound.toggleMute(); this.toast(this.sound.muted ? 'Sound off.' : 'Sound on.'); }
-    if (this.state === 'build') {
-      if (inp.hit('KeyB', 'Escape')) { this.state = 'playing'; return; }
-      for (let i = 0; i < BUILD_ORDER.length; i++) {
-        if (inp.hit(`Digit${i + 1}`, `Numpad${i + 1}`)) {
-          if (this.player.build(BUILD_ORDER[i], this)) this.state = 'playing';
-          return;
+  }
+}
+
+function doInteract() {
+  if (!game.started) {
+    game.started = true;
+    ensureAudio();
+    return;
+  }
+  if (game.buildOpen) {
+    game.buildOpen = false;
+    return;
+  }
+  ensureAudio();
+  const result = interact(game.player, game.world);
+  if (result === 'gather') sfx.chop();
+  else if (result === 'cooked') sfx.cook();
+  else if (result === 'pyre-lit') sfx.fire();
+  else if (result === 'sleep') {
+    sfx.sleep();
+    game.sleepUntil = performance.now() + 2500;
+  }
+}
+
+function doBuildMenu() {
+  if (!game.started) return;
+  game.buildOpen = !game.buildOpen;
+}
+
+function doBuildChoice(index) {
+  if (!game.buildOpen) return;
+  const keys = ['campfire', 'leanto', 'pyre', 'axe', 'waterskin'];
+  const key = keys[index];
+  if (!key) return;
+  ensureAudio();
+  const ok = key === 'axe' || key === 'waterskin' ? craft(game.player, key) : build(game.player, game.world, key);
+  if (ok) {
+    sfx.craft();
+    game.buildOpen = false;
+  } else {
+    game.player.message = 'Not enough materials for that yet.';
+    game.player.messageTimer = 2;
+  }
+}
+
+// Keyboard bindings.
+input.on('e', doInteract);
+input.on(' ', doSwing);
+input.on('b', doBuildMenu);
+input.on('q', () => {
+  if (game.started) {
+    ensureAudio();
+    if (drink(game.player, game.world)) sfx.drink();
+  }
+});
+input.on('enter', () => {
+  if (!game.started) {
+    game.started = true;
+    ensureAudio();
+  }
+});
+input.on('r', () => {
+  if (game.player.dead) location.reload();
+});
+input.on('escape', () => {
+  game.buildOpen = false;
+});
+for (let i = 1; i <= 6; i++) {
+  input.on(String(i), () => {
+    if (game.buildOpen) doBuildChoice(i - 1);
+    else if (game.started && eatSlot(game.player, i - 1)) sfx.pickup();
+  });
+}
+input.on('click', (x, y) => {
+  if (!game.started) {
+    game.started = true;
+    ensureAudio();
+  }
+});
+
+// A staged screenshot scene (?shot=cover&seed=7) starts the game already
+// playing, at the scene's fixed state, with no title screen.
+const shot = parseShotQuery(location.search);
+if (shot) {
+  stageShot(game, shot.shot);
+  game.started = true;
+  // The shot scenes freeze the clock a touch so the render is stable.
+  game.frozen = true;
+}
+
+let last = performance.now();
+let time = 0;
+let lastHowl = 0;
+
+function frame(now) {
+  const dt = Math.min(0.05, (now - last) / 1000);
+  last = now;
+  time += dt;
+  const { player, world, creatures, weather } = game;
+
+  if (game.started && !player.dead && !player.rescued) {
+    if (player.sleeping) {
+      if (now >= game.sleepUntil) wakeUp(player, world);
+    } else {
+      const mv = input.moveVector();
+      player.running = input.running();
+      movePlayer(player, mv.x, mv.y, dt, blocked);
+      updateGather(player, world, dt, (kind) => {
+        if (kind === 'pine' || kind === 'palm') sfx.chop();
+        else sfx.pickup();
+      });
+      tickWeather(weather, dt);
+      const alive = tickSurvival(player, world, dt, nearFire(), inLeanto(), isRaining(weather));
+      const events = tickCreatures(world, creatures, player, dt);
+      for (const ev of events) {
+        if (ev.kind === 'hurt') {
+          game.hurtFlash = 0.6;
+          renderer.shake = 0.8;
+          sfx.hurt();
+          if (ev.by === 'wolf') sfx.grunt();
+          player.message = ev.by === 'wolf' ? 'A wolf bites you! Get to the fire!' : 'The boar gores you!';
+          player.messageTimer = 2;
         }
       }
-      return;
+      if (!alive) {
+        sfx.lose();
+        stopFireCrackle();
+      }
+      updateRescue(player, world, dt, game);
+      if (player.rescued) {
+        sfx.win();
+        stopFireCrackle();
+      }
+      if (isNight(world) && now - lastHowl > 20000) {
+        lastHowl = now;
+        sfx.howl();
+      }
+      if (nearFire()) startFireCrackle();
+      else stopFireCrackle();
+      game.nearestThreat = threatNearby(creatures, player);
     }
-    if (this.state === 'paused') {
-      if (inp.hit('KeyP', 'Escape')) this.state = 'playing';
-      return;
-    }
-    // Playing.
-    if (inp.hit('KeyP', 'Escape')) { this.state = 'paused'; return; }
-    if (inp.hit('KeyB')) { this.state = 'build'; return; }
-    if (inp.hit('KeyE')) this.player.interact(this.world, this);
-    if (inp.hit('Space')) this.player.swing(this);
-    if (inp.hit('KeyQ')) this.player.drinkSkin(this);
-    for (let i = 0; i < 6; i++) {
-      if (inp.hit(`Digit${i + 1}`, `Numpad${i + 1}`)) { this.player.useSlot(i, this); return; }
-    }
+    if (game.hurtFlash > 0) game.hurtFlash -= dt;
   }
 
-  frame(now) {
-    const dt = Math.min(0.05, (now - this.last) / 1000 || 0.016);
-    this.last = now;
-    this.handleInput();
-    this.update(dt);
-    this.renderer.draw(this);
-    this.input.endFrame();
-    requestAnimationFrame((t) => this.frame(t));
+  if (!game.frozen) followPlayer(renderer, player);
+  else {
+    // Staged shots frame the player in the middle of the view.
+    renderer.camera.x = Math.max(0, Math.min(world.width - WORLD.viewWidth, player.x - WORLD.viewWidth / 2));
+    renderer.camera.y = Math.max(0, Math.min(world.height - WORLD.viewHeight, player.y - WORLD.viewHeight / 2));
   }
-
-  run() {
-    this.last = performance.now();
-    requestAnimationFrame((t) => this.frame(t));
-  }
+  drawFrame(renderer, game, time);
+  requestAnimationFrame(frame);
 }
 
-// Boot: a ?shot=<scene>&seed=<n> URL stages a scene for the screenshots.
-const params = new URLSearchParams(window.location.search);
-const seed = Number(params.get('seed') ?? 7) || 7;
-const game = new Game(seed);
-if (params.get('shot')) {
-  stageShotScene(game, params.get('shot'));
-  game.state = 'playing';
-}
-window.__shorebound = game;
-game.run();
+requestAnimationFrame(frame);

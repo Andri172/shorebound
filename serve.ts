@@ -1,15 +1,17 @@
-// serve.ts — a tiny static file server for playing Shorebound locally:
-//   node serve.ts        →  http://localhost:8080
-// It serves game/ and nothing else, with the MIME types a browser needs for
-// ES modules. Development only; the entry itself is main.ts.
+// Shorebound — a tiny static server for game/ (Node 22, standard library
+// only). Run `node serve.ts`, then open http://localhost:8080 to play.
+// It serves files under game/ and nothing outside it.
 
+import { createReadStream, statSync } from 'node:fs';
 import { createServer } from 'node:http';
-import { readFile } from 'node:fs/promises';
-import { extname, join, normalize } from 'node:path';
+import { extname, join, normalize, resolve, sep } from 'node:path';
 import { fileURLToPath } from 'node:url';
 
-const root = join(fileURLToPath(new URL('.', import.meta.url)), 'game');
-const port = Number(process.env.PORT ?? 8080);
+const root = resolve(fileURLToPath(new URL('./game', import.meta.url)));
+const args = process.argv.slice(2);
+const portIndex = args.indexOf('--port');
+const requested = portIndex === -1 ? 8080 : Number(args[portIndex + 1]);
+const port = Number.isInteger(requested) && requested > 0 && requested < 65536 ? requested : 8080;
 
 const MIME = {
   '.html': 'text/html; charset=utf-8',
@@ -19,22 +21,39 @@ const MIME = {
   '.json': 'application/json; charset=utf-8',
   '.png': 'image/png',
   '.jpg': 'image/jpeg',
-  '.svg': 'image/svg+xml',
+  '.jpeg': 'image/jpeg',
 };
 
-createServer(async (req, res) => {
+createServer((request, response) => {
+  const url = new URL(request.url ?? '/', 'http://localhost');
+  let pathname;
   try {
-    const url = new URL(req.url ?? '/', `http://localhost:${port}`);
-    let path = normalize(decodeURIComponent(url.pathname)).replace(/^(\.\.[/\\])+/, '');
-    if (path === '/' || path === '\\') path = '/index.html';
-    const file = join(root, path);
-    if (!file.startsWith(root)) { res.writeHead(403).end('forbidden'); return; }
-    const body = await readFile(file);
-    res.writeHead(200, { 'content-type': MIME[extname(file)] ?? 'application/octet-stream' });
-    res.end(body);
+    pathname = decodeURIComponent(url.pathname);
   } catch {
-    res.writeHead(404, { 'content-type': 'text/plain' }).end('not found');
+    response.writeHead(400).end('bad request');
+    return;
   }
-}).listen(port, () => {
-  console.log(`Shorebound is ashore at http://localhost:${port}`);
+  if (pathname.endsWith('/')) pathname += 'index.html';
+  const file = resolve(join(root, normalize(pathname)));
+  if (file !== root && !file.startsWith(root + sep)) {
+    response.writeHead(403).end('forbidden');
+    return;
+  }
+  let size;
+  try {
+    const stats = statSync(file);
+    if (!stats.isFile()) throw new Error('not a file');
+    size = stats.size;
+  } catch {
+    response.writeHead(404).end('not found');
+    return;
+  }
+  response.writeHead(200, {
+    'content-type': MIME[extname(file).toLowerCase()] ?? 'application/octet-stream',
+    'content-length': size,
+    'cache-control': 'no-store',
+  });
+  createReadStream(file).pipe(response);
+}).listen(port, '127.0.0.1', () => {
+  console.log(`Shorebound is on http://localhost:${port}`);
 });

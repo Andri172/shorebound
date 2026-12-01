@@ -1,654 +1,705 @@
-// render.js — everything Shorebound draws, and nothing it decides. Terrain,
-// harvest nodes, built structures, creatures and the castaway are painted to
-// the world layer; then a lighting pass lays the night (and the firelight
-// that pushes it back) over the top; then the HUD: meter bars, the day badge,
-// the weather, the inventory strip, prompts and toasts. Screens (title,
-// pause, build menu, game over, rescue) are drawn by the same hand so the
-// screenshots and the live game can never drift apart.
+// Shorebound — the renderer. Draws the whole game on one canvas: island,
+// pond and beach, every tree and stone, the survivor, boars and wolves, the
+// campfire's light, the HUD in the same hand-drawn art, and the day/night
+// sky. All art is drawn by this file's own code — no images anywhere.
 
-import { VIEW_W, VIEW_H, FIRE_RADIUS, RECIPES } from './config.js';
-import { TILE, T_WATER, T_SAND, T_GRASS, T_FOREST, T_POND } from './world.js';
-import { ITEM_ORDER, ITEM_NAMES } from './player.js';
-import { clamp, lerp } from './random.js';
+import { WORLD } from './config.js';
+import { daylight, isNight } from './player.js';
+import { heightAt, isWater } from './world.js';
+import { skyBody } from './weather.js';
 
-const INK = '#1d150c';
-const PARCH = 'rgba(24,18,10,0.82)';
-const PARCH_EDGE = '#c9a86a';
+const VIEW_W = WORLD.viewWidth;
+const VIEW_H = WORLD.viewHeight;
 
-export class Renderer {
-  constructor(canvas) {
-    this.canvas = canvas;
-    this.ctx = canvas.getContext('2d');
-    this.light = document.createElement('canvas');
-    this.light.width = VIEW_W; this.light.height = VIEW_H;
-    this.lctx = this.light.getContext('2d');
-    this.t = 0;
-  }
+// Palette: warm sand, deep green, cold night blue. The HUD reuses these so
+// the interface reads as part of the world.
+export const PALETTE = {
+  sand: '#d9c08a',
+  sandDark: '#c2a76c',
+  grass: '#5d8a4a',
+  grassDark: '#476b38',
+  forest: '#3c6b34',
+  water: '#3f7d9e',
+  waterDeep: '#2c5f7c',
+  night: '#0d1b33',
+  fire: '#ff9a3c',
+  fireCore: '#ffd23c',
+  hudBg: 'rgba(12, 20, 12, 0.72)',
+  hudText: '#f2e8c9',
+};
 
-  cameraFor(p) {
-    return {
-      x: clamp(p.x - VIEW_W / 2, 0, Math.max(0, 2560 - VIEW_W)),
-      y: clamp(p.y - VIEW_H / 2, 0, Math.max(0, 1920 - VIEW_H)),
-    };
-  }
+export function createRenderer(canvas) {
+  const ctx = canvas.getContext('2d');
+  canvas.width = VIEW_W;
+  canvas.height = VIEW_H;
+  return { canvas, ctx, camera: { x: 0, y: 0 }, shake: 0 };
+}
 
-  draw(game) {
-    const { ctx } = this;
-    const p = game.player;
-    const cam = this.cameraFor(p);
-    this.t = game.time;
-    ctx.save();
-    ctx.translate(-cam.x, -cam.y);
-    this.drawTerrain(ctx, game, cam);
-    this.drawNodes(ctx, game);
-    this.drawStructures(ctx, game);
-    if (game.pyreLit) this.drawRescueShip(ctx, game);
-    this.drawCreatures(ctx, game);
-    if (!p.dead) this.drawPlayer(ctx, game);
-    this.drawFloaters(ctx, game);
-    ctx.restore();
-    this.drawLighting(ctx, game, cam);
-    this.drawRain(ctx, game);
-    this.drawHud(ctx, game);
-    if (game.state === 'title') this.drawTitle(ctx, game);
-    if (game.state === 'paused') this.drawPause(ctx, game);
-    if (game.state === 'build') this.drawBuildMenu(ctx, game);
-    if (game.state === 'over') this.drawGameOver(ctx, game);
-    if (game.state === 'won') this.drawVictory(ctx, game);
-    if (p.hurtFlash > 0) {
-      ctx.fillStyle = `rgba(190,30,20,${p.hurtFlash * 0.22})`;
-      ctx.fillRect(0, 0, VIEW_W, VIEW_H);
-    }
-  }
+function clampCamera(renderer, world) {
+  const cam = renderer.camera;
+  cam.x = Math.max(0, Math.min(world.width - VIEW_W, cam.x));
+  cam.y = Math.max(0, Math.min(world.height - VIEW_H, cam.y));
+}
 
-  // ---------- world ----------
+export function followPlayer(renderer, player) {
+  renderer.camera.x = player.x - VIEW_W / 2;
+  renderer.camera.y = player.y - VIEW_H / 2;
+  clampCamera(renderer, { width: WORLD.width, height: WORLD.height });
+}
 
-  drawTerrain(ctx, game, cam) {
-    const w = game.world;
-    const x0 = Math.max(0, Math.floor(cam.x / TILE)), x1 = Math.min(w.cols - 1, Math.ceil((cam.x + VIEW_W) / TILE));
-    const y0 = Math.max(0, Math.floor(cam.y / TILE)), y1 = Math.min(w.rows - 1, Math.ceil((cam.y + VIEW_H) / TILE));
-    for (let ty = y0; ty <= y1; ty++) {
-      for (let tx = x0; tx <= x1; tx++) {
-        const t = w.tileAt(tx, ty);
-        const x = tx * TILE, y = ty * TILE;
-        ctx.fillStyle = [ '#2e6b8a', '#e6cf92', '#69a24b', '#49793a', '#3f8ea6' ][t];
-        ctx.fillRect(x, y, TILE + 1, TILE + 1);
-        if (t === T_GRASS || t === T_FOREST) {
-          ctx.fillStyle = t === T_FOREST ? 'rgba(0,0,0,0.10)' : 'rgba(255,255,255,0.05)';
-          if ((tx * 7 + ty * 13) % 3 === 0) ctx.fillRect(x + 8, y + 10, 20, 5);
-          if ((tx * 5 + ty * 11) % 4 === 0) ctx.fillRect(x + 34, y + 40, 16, 4);
-        }
-        if (t === T_SAND) {
-          ctx.fillStyle = 'rgba(160,120,60,0.18)';
-          if ((tx * 3 + ty * 7) % 4 === 0) ctx.fillRect(x + 12, y + 30, 14, 4);
-        }
-        if (t === T_WATER) {
-          const ph = Math.sin(this.t * 1.3 + (tx + ty) * 0.9) * 0.5 + 0.5;
-          ctx.fillStyle = `rgba(255,255,255,${0.05 + ph * 0.07})`;
-          ctx.fillRect(x + 6, y + 18 + ph * 8, 26, 3);
-          ctx.fillRect(x + 30, y + 44 - ph * 6, 20, 3);
-        }
-        if (t === T_POND) {
-          ctx.fillStyle = 'rgba(255,255,255,0.13)';
-          ctx.fillRect(x + 10, y + 22, 30, 3);
-        }
-      }
-    }
-    // Pond rim.
-    ctx.strokeStyle = 'rgba(230,207,146,0.8)';
-    ctx.lineWidth = 5;
-    ctx.beginPath();
-    ctx.arc(w.pond.x, w.pond.y, w.pond.r + 4, 0, Math.PI * 2);
-    ctx.stroke();
-    // Set dressing.
-    for (const d of w.decor) {
-      if (d.x < cam.x - 40 || d.x > cam.x + VIEW_W + 40 || d.y < cam.y - 40 || d.y > cam.y + VIEW_H + 40) continue;
-      if (d.kind === 'pebble') { ctx.fillStyle = '#9a958c'; ctx.beginPath(); ctx.arc(d.x, d.y, d.r, 0, 7); ctx.fill(); }
-      else if (d.kind === 'shell') { ctx.fillStyle = '#f3e3d3'; ctx.beginPath(); ctx.arc(d.x, d.y, d.r, 0, 7); ctx.fill(); }
-      else if (d.kind === 'flower') { ctx.fillStyle = '#e86a92'; ctx.beginPath(); ctx.arc(d.x, d.y, d.r, 0, 7); ctx.fill(); ctx.fillStyle = '#ffd94d'; ctx.fillRect(d.x - 1, d.y - 1, 2, 2); }
-      else { ctx.strokeStyle = 'rgba(40,80,30,0.5)'; ctx.beginPath(); ctx.moveTo(d.x, d.y); ctx.lineTo(d.x + 3, d.y - 7); ctx.moveTo(d.x + 4, d.y); ctx.lineTo(d.x + 7, d.y - 6); ctx.stroke(); }
-    }
-  }
-
-  drawNodes(ctx, game) {
-    for (const n of game.world.nodes) {
-      const sway = Math.sin(this.t * 1.4 + n.sway) * 2;
-      if (n.kind === 'pine') {
-        if (n.charges <= 0) { this.stump(ctx, n.x, n.y); continue; }
-        ctx.fillStyle = '#6b4a2b'; ctx.fillRect(n.x - 4, n.y - 6, 8, 16);
-        ctx.fillStyle = '#2c5d33';
-        for (let i = 0; i < 3; i++) {
-          const wdt = 34 - i * 8, yy = n.y - 12 - i * 15;
-          ctx.beginPath(); ctx.moveTo(n.x - wdt / 2 + sway * (i + 1) * 0.4, yy + 12); ctx.lineTo(n.x + sway * (i + 1) * 0.4, yy - 10); ctx.lineTo(n.x + wdt / 2 + sway * (i + 1) * 0.4, yy + 12); ctx.closePath(); ctx.fill();
-        }
-        if (n.hits > 0) this.hitMarks(ctx, n.x, n.y - 4, n.hits);
-      } else if (n.kind === 'palm') {
-        if (n.charges <= 0) { this.stump(ctx, n.x, n.y); continue; }
-        ctx.strokeStyle = '#8a6a3c'; ctx.lineWidth = 7;
-        ctx.beginPath(); ctx.moveTo(n.x, n.y + 8); ctx.quadraticCurveTo(n.x + 8, n.y - 18, n.x + 16 + sway, n.y - 34); ctx.stroke();
-        ctx.strokeStyle = '#3f7d3a'; ctx.lineWidth = 4;
-        for (let i = 0; i < 5; i++) {
-          const a = -0.4 - i * 0.5;
-          ctx.beginPath(); ctx.moveTo(n.x + 16 + sway, n.y - 34);
-          ctx.quadraticCurveTo(n.x + 16 + Math.cos(a) * 20, n.y - 34 + Math.sin(a) * 14 - 6, n.x + 16 + Math.cos(a) * 30, n.y - 34 + Math.sin(a) * 20 + 8);
+function drawTerrain(renderer, world) {
+  const { ctx, camera } = renderer;
+  const tile = 88;
+  const x0 = Math.max(0, Math.floor(camera.x / tile) * tile);
+  const y0 = Math.max(0, Math.floor(camera.y / tile) * tile);
+  for (let y = y0; y < camera.y + VIEW_H + tile; y += tile) {
+    for (let x = x0; x < camera.x + VIEW_W + tile; x += tile) {
+      const h = heightAt(world, x + tile / 2, y + tile / 2);
+      let fill;
+      if (h < 0.12) fill = PALETTE.waterDeep;
+      else if (h < 0.2) fill = PALETTE.water;
+      else if (h < 0.3) fill = PALETTE.sand;
+      else if (h < 0.45) fill = PALETTE.sandDark;
+      else fill = (Math.floor(x / tile) + Math.floor(y / tile)) % 2 === 0 ? PALETTE.grass : PALETTE.grassDark;
+      ctx.fillStyle = fill;
+      ctx.fillRect(x - camera.x, y - camera.y, tile + 1, tile + 1);
+      // A few grass blades on the green tiles, placed by a stable hash.
+      if (h >= 0.3) {
+        const hash = Math.abs(Math.sin(x * 12.9898 + y * 78.233) * 43758.5453) % 1;
+        if (hash > 0.45) {
+          ctx.strokeStyle = 'rgba(30, 60, 25, 0.5)';
+          ctx.lineWidth = 1.5;
+          const bx = x - camera.x + (hash * tile) % tile;
+          const by = y - camera.y + ((hash * 7) % 1) * tile;
+          ctx.beginPath();
+          ctx.moveTo(bx, by);
+          ctx.lineTo(bx + 3, by - 8);
           ctx.stroke();
         }
-        ctx.fillStyle = '#7a5b26';
-        ctx.beginPath(); ctx.arc(n.x + 13 + sway, n.y - 30, 4, 0, 7); ctx.arc(n.x + 20 + sway, n.y - 29, 4, 0, 7); ctx.fill();
-      } else if (n.kind === 'bush') {
-        ctx.fillStyle = '#3c6e35';
-        ctx.beginPath(); ctx.arc(n.x, n.y, 17, 0, 7); ctx.arc(n.x - 12, n.y + 4, 12, 0, 7); ctx.arc(n.x + 12, n.y + 4, 12, 0, 7); ctx.fill();
-        if (n.charges > 0) {
-          ctx.fillStyle = '#d23c4e';
-          const spots = [[-8, -6], [6, -10], [0, 4], [11, 2], [-13, 3]];
-          for (let i = 0; i < n.charges + 2; i++) { const [sx, sy] = spots[i % spots.length]; ctx.beginPath(); ctx.arc(n.x + sx, n.y + sy, 3.4, 0, 7); ctx.fill(); }
-        }
-      } else if (n.kind === 'grass') {
-        if (n.charges <= 0) continue;
-        ctx.strokeStyle = '#c9b458'; ctx.lineWidth = 3;
-        for (let i = -2; i <= 2; i++) {
-          ctx.beginPath(); ctx.moveTo(n.x + i * 5, n.y + 6);
-          ctx.quadraticCurveTo(n.x + i * 5 + sway, n.y - 8, n.x + i * 6 + sway * 1.6, n.y - 16 - Math.abs(i)); ctx.stroke();
-        }
-      } else if (n.kind === 'rock') {
-        if (n.charges <= 0) continue;
-        ctx.fillStyle = '#8d8d94';
-        ctx.beginPath(); ctx.moveTo(n.x - 16, n.y + 8); ctx.lineTo(n.x - 8, n.y - 10); ctx.lineTo(n.x + 6, n.y - 14); ctx.lineTo(n.x + 16, n.y + 6); ctx.closePath(); ctx.fill();
-        ctx.fillStyle = 'rgba(255,255,255,0.25)'; ctx.fillRect(n.x - 6, n.y - 9, 8, 4);
-      } else if (n.kind === 'driftwood') {
-        if (n.charges <= 0) continue;
-        ctx.strokeStyle = '#a08454'; ctx.lineWidth = 6;
-        ctx.beginPath(); ctx.moveTo(n.x - 16, n.y + 4); ctx.quadraticCurveTo(n.x, n.y - 6, n.x + 17, n.y + 2); ctx.stroke();
-        ctx.lineWidth = 3;
-        ctx.beginPath(); ctx.moveTo(n.x + 4, n.y - 2); ctx.lineTo(n.x + 14, n.y - 12); ctx.stroke();
       }
     }
   }
+  // The pond: a still blue ellipse with a pale rim.
+  ctx.fillStyle = PALETTE.water;
+  ctx.beginPath();
+  ctx.ellipse(world.pond.x - camera.x, world.pond.y - camera.y, world.pond.rx, world.pond.ry, 0, 0, Math.PI * 2);
+  ctx.fill();
+  ctx.strokeStyle = 'rgba(240, 244, 220, 0.5)';
+  ctx.lineWidth = 3;
+  ctx.stroke();
+}
 
-  stump(ctx, x, y) {
-    ctx.fillStyle = '#7a5a34'; ctx.fillRect(x - 7, y - 2, 14, 9);
-    ctx.fillStyle = '#c9a86a'; ctx.fillRect(x - 7, y - 4, 14, 4);
-  }
-
-  hitMarks(ctx, x, y, hits) {
-    ctx.fillStyle = 'rgba(30,20,10,0.75)';
-    for (let i = 0; i < hits; i++) ctx.fillRect(x - 5 + i * 5, y - 3, 3, 7);
-  }
-
-  drawStructures(ctx, game) {
-    for (const s of game.structures) {
-      if (s.kind === 'campfire') {
-        ctx.fillStyle = '#5d5d63';
-        for (let i = 0; i < 5; i++) { const a = (i / 5) * Math.PI * 2; ctx.beginPath(); ctx.arc(s.x + Math.cos(a) * 15, s.y + Math.sin(a) * 11, 4.5, 0, 7); ctx.fill(); }
-        ctx.strokeStyle = '#6b4a2b'; ctx.lineWidth = 5;
-        ctx.beginPath(); ctx.moveTo(s.x - 11, s.y + 6); ctx.lineTo(s.x + 11, s.y - 4); ctx.moveTo(s.x - 10, s.y - 5); ctx.lineTo(s.x + 10, s.y + 7); ctx.stroke();
-        const fl = 1 + Math.sin(this.t * 11 + s.x) * 0.16 + Math.sin(this.t * 23) * 0.07;
-        ctx.fillStyle = '#ff9a2e';
-        ctx.beginPath(); ctx.moveTo(s.x - 9, s.y + 5); ctx.quadraticCurveTo(s.x, s.y - 28 * fl, s.x + 9, s.y + 5); ctx.closePath(); ctx.fill();
-        ctx.fillStyle = '#ffd94d';
-        ctx.beginPath(); ctx.moveTo(s.x - 4.5, s.y + 5); ctx.quadraticCurveTo(s.x, s.y - 15 * fl, s.x + 4.5, s.y + 5); ctx.closePath(); ctx.fill();
-      } else if (s.kind === 'leanTo') {
-        ctx.fillStyle = 'rgba(0,0,0,0.18)';
-        ctx.beginPath(); ctx.ellipse(s.x + 4, s.y + 14, 40, 10, 0, 0, 7); ctx.fill();
-        ctx.strokeStyle = '#6b4a2b'; ctx.lineWidth = 5;
-        ctx.beginPath(); ctx.moveTo(s.x - 30, s.y + 14); ctx.lineTo(s.x, s.y - 22); ctx.lineTo(s.x + 30, s.y + 14); ctx.stroke();
-        ctx.strokeStyle = '#3f7d3a'; ctx.lineWidth = 6;
-        for (let i = -2; i <= 2; i++) {
-          ctx.beginPath(); ctx.moveTo(s.x - 30 + (i + 2) * 4, s.y + 13 - Math.abs(i) * 1.5);
-          ctx.lineTo(s.x + i * 7, s.y - 20 - Math.abs(i) * -1);
-          ctx.lineTo(s.x + 30 - (2 - i) * 4, s.y + 13 - Math.abs(i) * 1.5); ctx.stroke();
-        }
-        ctx.fillStyle = '#8a6a3c'; ctx.fillRect(s.x - 20, s.y + 10, 40, 6);
-      } else if (s.kind === 'pyre') {
-        // A stacked tower of logs on the sand, waiting for a spark — or smoking.
-        ctx.fillStyle = '#6b4a2b';
-        for (let row = 0; row < 4; row++) {
-          const wdt = 46 - row * 8, yy = s.y + 12 - row * 9;
-          ctx.fillRect(s.x - wdt / 2, yy, wdt, 7);
-          ctx.fillStyle = row % 2 ? '#7a5a34' : '#5d4126';
-        }
-        ctx.strokeStyle = '#4a3520'; ctx.lineWidth = 4;
-        ctx.beginPath(); ctx.moveTo(s.x, s.y - 26); ctx.lineTo(s.x, s.y - 44); ctx.stroke();
-        ctx.fillStyle = '#d8cfc0'; ctx.fillRect(s.x, s.y - 44, 16, 10);
-        if (game.pyreLit) {
-          const fl = 1 + Math.sin(this.t * 9) * 0.2;
-          ctx.fillStyle = '#ff9a2e';
-          ctx.beginPath(); ctx.moveTo(s.x - 14, s.y + 8); ctx.quadraticCurveTo(s.x, s.y - 40 * fl, s.x + 14, s.y + 8); ctx.closePath(); ctx.fill();
-          ctx.fillStyle = 'rgba(230,230,230,0.5)';
-          for (let i = 0; i < 4; i++) {
-            const yy = s.y - 30 - ((this.t * 26 + i * 34) % 130);
-            const xx = s.x + Math.sin(this.t * 2 + i * 2.4) * (6 + (s.y - yy) * 0.08);
-            ctx.beginPath(); ctx.arc(xx, yy, 7 + (s.y - yy) * 0.06, 0, 7); ctx.fill();
-          }
-        }
-      }
-    }
-  }
-
-  /** Once the pyre is lit, a ship under sail crosses the southern water. */
-  drawRescueShip(ctx, game) {
-    const x = game.world.spawn.x + 330 + Math.sin(this.t * 0.3) * 6;
-    const y = 1852 + Math.sin(this.t * 1.1) * 3;
-    ctx.fillStyle = 'rgba(20,16,12,0.85)';
+function drawNode(renderer, node, time) {
+  const { ctx, camera } = renderer;
+  const x = node.x - camera.x;
+  const y = node.y - camera.y;
+  const sway = Math.sin(time * 1.2 + node.sway) * 0.06;
+  ctx.save();
+  ctx.translate(x, y);
+  ctx.rotate(sway);
+  if (node.kind === 'pine') {
+    ctx.fillStyle = '#5a3a22';
+    ctx.fillRect(-3, 0, 6, 14);
+    ctx.fillStyle = node.hitsLeft < node.maxHits ? '#2f5b2a' : '#3c6b34';
     ctx.beginPath();
-    ctx.moveTo(x - 46, y); ctx.lineTo(x + 46, y); ctx.lineTo(x + 30, y + 13); ctx.lineTo(x - 30, y + 13); ctx.closePath(); ctx.fill();
-    ctx.fillRect(x - 2, y - 44, 4, 44);
-    ctx.fillStyle = 'rgba(243,227,194,0.92)';
-    ctx.beginPath(); ctx.moveTo(x + 4, y - 42); ctx.lineTo(x + 4, y - 6); ctx.lineTo(x + 30, y - 6); ctx.closePath(); ctx.fill();
-    ctx.beginPath(); ctx.moveTo(x - 4, y - 36); ctx.lineTo(x - 4, y - 8); ctx.lineTo(x - 24, y - 8); ctx.closePath(); ctx.fill();
-  }
-
-  drawCreatures(ctx, game) {
-    for (const c of game.creatures.list) {
-      ctx.save();
-      ctx.translate(c.x, c.y);
-      ctx.fillStyle = 'rgba(0,0,0,0.22)';
-      ctx.beginPath(); ctx.ellipse(0, c.r * 0.8, c.r * 1.05, c.r * 0.36, 0, 0, 7); ctx.fill();
-      const bob = Math.sin(c.walkCycle) * 1.6;
-      ctx.translate(0, bob * 0.4);
-      if (c.kind === 'boar') {
-        ctx.fillStyle = c.flash > 0 ? '#c96a5a' : '#6e5646';
-        ctx.beginPath(); ctx.ellipse(0, 0, 19, 13, 0, 0, 7); ctx.fill();
-        ctx.beginPath(); ctx.arc(Math.cos(c.face) * 13, Math.sin(c.face) * 9, 9, 0, 7); ctx.fill();
-        ctx.fillStyle = '#f3ead8';
-        const a = c.face;
-        ctx.beginPath(); ctx.moveTo(Math.cos(a - 0.5) * 18, Math.sin(a - 0.5) * 13); ctx.lineTo(Math.cos(a - 0.2) * 23, Math.sin(a - 0.2) * 16); ctx.lineTo(Math.cos(a - 0.65) * 15, Math.sin(a - 0.65) * 10); ctx.closePath(); ctx.fill();
-        ctx.strokeStyle = '#57453a'; ctx.lineWidth = 3;
-        ctx.beginPath(); ctx.moveTo(-Math.cos(a) * 16, -Math.sin(a) * 11); ctx.quadraticCurveTo(-Math.cos(a) * 24, -Math.sin(a) * 16 + 4, -Math.cos(a) * 22, -Math.sin(a) * 8); ctx.stroke();
-        ctx.fillStyle = '#241a12';
-        ctx.beginPath(); ctx.arc(Math.cos(a) * 19, Math.sin(a) * 12, 2.6, 0, 7); ctx.fill();
-        if (c.dead) { ctx.rotate(Math.PI / 2); }
-      } else {
-        // Wolf: lean grey body, pricked ears, and eyes that catch the light.
-        ctx.fillStyle = c.flash > 0 ? '#c96a5a' : '#7d828c';
-        ctx.beginPath(); ctx.ellipse(0, 0, 18, 10, 0, 0, 7); ctx.fill();
-        const a = c.face;
-        ctx.beginPath(); ctx.arc(Math.cos(a) * 14, Math.sin(a) * 8, 8, 0, 7); ctx.fill();
-        ctx.beginPath();
-        ctx.moveTo(Math.cos(a - 0.6) * 16, Math.sin(a - 0.6) * 10);
-        ctx.lineTo(Math.cos(a - 0.35) * 24, Math.sin(a - 0.35) * 14);
-        ctx.lineTo(Math.cos(a - 0.8) * 12, Math.sin(a - 0.8) * 7);
-        ctx.closePath(); ctx.fill();
-        ctx.strokeStyle = '#5d6169'; ctx.lineWidth = 4;
-        ctx.beginPath(); ctx.moveTo(-Math.cos(a) * 15, -Math.sin(a) * 8); ctx.lineTo(-Math.cos(a) * 26, -Math.sin(a) * 12 - 3); ctx.stroke();
-        const night = game.sky.isNight;
-        ctx.fillStyle = night ? '#ffb02e' : '#241a12';
-        ctx.beginPath(); ctx.arc(Math.cos(a) * 17, Math.sin(a) * 10 - 2, night ? 2.4 : 2, 0, 7); ctx.fill();
-        if (c.dead) { ctx.rotate(Math.PI / 2); }
-      }
-      ctx.restore();
-      if (c.dead) {
-        ctx.fillStyle = 'rgba(120,30,20,0.5)';
-        ctx.beginPath(); ctx.ellipse(c.x, c.y + 8, 16, 5, 0, 0, 7); ctx.fill();
-      }
-      if (!c.dead && c.hp < c.maxHp) {
-        ctx.fillStyle = 'rgba(0,0,0,0.55)'; ctx.fillRect(c.x - 15, c.y - c.r - 13, 30, 5);
-        ctx.fillStyle = '#d84a3a'; ctx.fillRect(c.x - 15, c.y - c.r - 13, 30 * (c.hp / c.maxHp), 5);
-      }
-    }
-  }
-
-  drawPlayer(ctx, game) {
-    const p = game.player;
-    ctx.save();
-    ctx.translate(p.x, p.y);
-    ctx.fillStyle = 'rgba(0,0,0,0.25)';
-    ctx.beginPath(); ctx.ellipse(0, 13, 14, 5, 0, 0, 7); ctx.fill();
-    const bob = p.moving ? Math.abs(Math.sin(p.walkCycle)) * 2.4 : 0;
-    ctx.translate(0, -bob);
-    // Legs.
-    ctx.strokeStyle = '#5a4632'; ctx.lineWidth = 5;
-    const stride = p.moving ? Math.sin(p.walkCycle) * 6 : 0;
+    ctx.moveTo(0, -42);
+    ctx.lineTo(-20, -6);
+    ctx.lineTo(20, -6);
+    ctx.closePath();
+    ctx.fill();
     ctx.beginPath();
-    ctx.moveTo(0, 4); ctx.lineTo(Math.cos(p.face + 1.9) * 8 + stride * 0.4, 13);
-    ctx.moveTo(0, 4); ctx.lineTo(Math.cos(p.face - 1.9) * 8 - stride * 0.4, 13);
+    ctx.moveTo(0, -56);
+    ctx.lineTo(-14, -24);
+    ctx.lineTo(14, -24);
+    ctx.closePath();
+    ctx.fill();
+  } else if (node.kind === 'palm') {
+    ctx.fillStyle = '#6b4a2a';
+    ctx.fillRect(-3, -10, 6, 26);
+    ctx.strokeStyle = '#4a7a35';
+    ctx.lineWidth = 5;
+    for (let i = 0; i < 5; i++) {
+      const a = -Math.PI / 2 + (i - 2) * 0.5;
+      ctx.beginPath();
+      ctx.moveTo(0, -10);
+      ctx.quadraticCurveTo(Math.cos(a) * 22, -10 + Math.sin(a) * 22 - 8, Math.cos(a) * 34, -10 + Math.sin(a) * 34 + 6);
+      ctx.stroke();
+    }
+    ctx.fillStyle = '#7a4a20';
+    ctx.beginPath();
+    ctx.arc(4, -8, 4, 0, Math.PI * 2);
+    ctx.arc(-4, -6, 4, 0, Math.PI * 2);
+    ctx.fill();
+  } else if (node.kind === 'berry') {
+    ctx.fillStyle = '#2f5b2a';
+    ctx.beginPath();
+    ctx.arc(-8, -4, 12, 0, Math.PI * 2);
+    ctx.arc(8, -6, 12, 0, Math.PI * 2);
+    ctx.arc(0, -14, 11, 0, Math.PI * 2);
+    ctx.fill();
+    ctx.fillStyle = '#c23b5e';
+    for (const [bx, by] of [[-8, -10], [6, -14], [0, -4], [10, -4]]) {
+      ctx.beginPath();
+      ctx.arc(bx, by, 3.2, 0, Math.PI * 2);
+      ctx.fill();
+    }
+  } else if (node.kind === 'fibre') {
+    ctx.strokeStyle = '#b8a95a';
+    ctx.lineWidth = 2.5;
+    for (let i = -2; i <= 2; i++) {
+      ctx.beginPath();
+      ctx.moveTo(i * 4, 0);
+      ctx.quadraticCurveTo(i * 6, -14, i * 8, -20 - Math.abs(i) * -2);
+      ctx.stroke();
+    }
+  } else if (node.kind === 'stone') {
+    ctx.fillStyle = '#8a8d90';
+    ctx.beginPath();
+    ctx.ellipse(0, -4, 14, 9, 0, 0, Math.PI * 2);
+    ctx.fill();
+    ctx.fillStyle = '#a9adb0';
+    ctx.beginPath();
+    ctx.ellipse(-3, -7, 8, 5, -0.3, 0, Math.PI * 2);
+    ctx.fill();
+  }
+  ctx.restore();
+  // A fading ring shows a node is spent.
+  if (node.hitsLeft < node.maxHits) {
+    ctx.fillStyle = 'rgba(255,255,255,0.85)';
+    ctx.font = 'bold 11px sans-serif';
+    ctx.textAlign = 'center';
+    ctx.fillText(`${node.hitsLeft}/${node.maxHits}`, x, y - 52);
+  }
+}
+
+function drawStructure(renderer, world) {
+  const { ctx, camera } = renderer;
+  if (world.fire) {
+    const x = world.fire.x - camera.x;
+    const y = world.fire.y - camera.y;
+    ctx.fillStyle = '#6e6e6e';
+    ctx.beginPath();
+    ctx.ellipse(x, y + 6, 26, 10, 0, 0, Math.PI * 2);
+    ctx.fill();
+    ctx.strokeStyle = '#4a2c14';
+    ctx.lineWidth = 4;
+    ctx.beginPath();
+    ctx.moveTo(x - 18, y + 2);
+    ctx.lineTo(x + 18, y + 8);
+    ctx.moveTo(x + 18, y + 2);
+    ctx.lineTo(x - 18, y + 8);
     ctx.stroke();
-    // Body: a salt-faded red shirt.
-    ctx.fillStyle = '#b6493a';
-    ctx.beginPath(); ctx.ellipse(0, 0, 10.5, 12, 0, 0, 7); ctx.fill();
-    // Head with a straw hat.
-    ctx.fillStyle = '#d9a066';
-    ctx.beginPath(); ctx.arc(0, -13, 7, 0, 7); ctx.fill();
-    ctx.fillStyle = '#d8b25c';
-    ctx.beginPath(); ctx.ellipse(0, -16, 11, 3.6, 0, 0, 7); ctx.fill();
-    ctx.fillRect(-5, -21, 10, 5);
-    // The tool arm: fists, or the stone axe once crafted.
-    const armA = p.face + 0.7 + (p.swingAnim > 0 ? -Math.sin(p.swingAnim * Math.PI) * 1.5 : 0);
-    const hx = Math.cos(armA) * 13, hy = Math.sin(armA) * 11;
-    ctx.strokeStyle = '#d9a066'; ctx.lineWidth = 4.5;
-    ctx.beginPath(); ctx.moveTo(2, -2); ctx.lineTo(hx, hy); ctx.stroke();
-    if (p.hasAxe) {
-      ctx.strokeStyle = '#7a5a34'; ctx.lineWidth = 3.5;
-      ctx.beginPath(); ctx.moveTo(hx, hy); ctx.lineTo(hx + Math.cos(armA) * 11, hy + Math.sin(armA) * 11); ctx.stroke();
-      ctx.fillStyle = '#9a9aa2';
-      ctx.beginPath(); ctx.arc(hx + Math.cos(armA) * 12, hy + Math.sin(armA) * 12, 4.6, 0, 7); ctx.fill();
+    if (world.fire.lit) {
+      const flick = 1 + Math.sin(Date.now() / 90) * 0.12;
+      ctx.fillStyle = PALETTE.fire;
+      ctx.beginPath();
+      ctx.moveTo(x, y - 34 * flick);
+      ctx.quadraticCurveTo(x + 12, y - 8, x, y + 4);
+      ctx.quadraticCurveTo(x - 12, y - 8, x, y - 34 * flick);
+      ctx.fill();
+      ctx.fillStyle = PALETTE.fireCore;
+      ctx.beginPath();
+      ctx.moveTo(x, y - 20 * flick);
+      ctx.quadraticCurveTo(x + 7, y - 4, x, y + 4);
+      ctx.quadraticCurveTo(x - 7, y - 4, x, y - 20 * flick);
+      ctx.fill();
     }
-    if (p.hasWaterskin) {
-      ctx.fillStyle = '#8a6a3c';
-      ctx.beginPath(); ctx.ellipse(-9, 5, 4.5, 6, 0.4, 0, 7); ctx.fill();
+  }
+  if (world.leanto) {
+    const x = world.leanto.x - camera.x;
+    const y = world.leanto.y - camera.y;
+    ctx.fillStyle = '#7a5a34';
+    ctx.beginPath();
+    ctx.moveTo(x - 34, y + 12);
+    ctx.lineTo(x - 30, y - 26);
+    ctx.lineTo(x + 30, y - 26);
+    ctx.lineTo(x + 34, y + 12);
+    ctx.closePath();
+    ctx.fill();
+    ctx.strokeStyle = '#4a7a35';
+    ctx.lineWidth = 3;
+    for (let i = -2; i <= 2; i++) {
+      ctx.beginPath();
+      ctx.moveTo(x + i * 12, y - 26);
+      ctx.lineTo(x + i * 14, y + 12);
+      ctx.stroke();
     }
+    ctx.fillStyle = '#2c1f10';
+    ctx.fillRect(x - 12, y - 8, 24, 20);
+  }
+  if (world.pyre) {
+    const x = world.pyre.x - camera.x;
+    const y = world.pyre.y - camera.y;
+    ctx.fillStyle = '#5a3a22';
+    ctx.strokeStyle = '#4a2c14';
+    ctx.lineWidth = 5;
+    for (let i = 0; i < 4; i++) {
+      const a = (i / 4) * Math.PI;
+      ctx.beginPath();
+      ctx.moveTo(x - 20 + i * 13, y + 10);
+      ctx.lineTo(x - 14 + i * 13, y - 22);
+      ctx.stroke();
+    }
+    if (world.pyre.lit) {
+      ctx.fillStyle = PALETTE.fire;
+      ctx.beginPath();
+      ctx.moveTo(x, y - 52);
+      ctx.quadraticCurveTo(x + 18, y - 12, x, y + 6);
+      ctx.quadraticCurveTo(x - 18, y - 12, x, y - 52);
+      ctx.fill();
+      ctx.fillStyle = 'rgba(220, 220, 220, 0.55)';
+      ctx.beginPath();
+      ctx.ellipse(x + 10, y - 90, 12, 34, 0.2, 0, Math.PI * 2);
+      ctx.fill();
+    }
+  }
+}
+
+function drawPlayer(renderer, player, time) {
+  const { ctx, camera } = renderer;
+  const x = player.x - camera.x;
+  const y = player.y - camera.y;
+  const bob = player.moving ? Math.sin(time * 10) * 2 : 0;
+  ctx.save();
+  ctx.translate(x, y + bob);
+  // Shadow.
+  ctx.fillStyle = 'rgba(0,0,0,0.3)';
+  ctx.beginPath();
+  ctx.ellipse(0, 12 - bob, 14, 5, 0, 0, Math.PI * 2);
+  ctx.fill();
+  // Body: a castaway in a torn shirt, axe on the shoulder when owned.
+  ctx.fillStyle = '#c98a4a';
+  ctx.beginPath();
+  ctx.arc(0, -6, 11, 0, Math.PI * 2);
+  ctx.fill();
+  ctx.fillStyle = '#e8b98a';
+  ctx.beginPath();
+  ctx.arc(0, -22, 8, 0, Math.PI * 2);
+  ctx.fill();
+  ctx.fillStyle = '#3a2e1e';
+  ctx.beginPath();
+  ctx.arc(0, -26, 8, Math.PI, 0);
+  ctx.fill();
+  ctx.fillStyle = '#202020';
+  ctx.beginPath();
+  ctx.arc(-3, -23, 1.4, 0, Math.PI * 2);
+  ctx.arc(3, -23, 1.4, 0, Math.PI * 2);
+  ctx.fill();
+  // Facing tick.
+  ctx.strokeStyle = '#e8b98a';
+  ctx.lineWidth = 2;
+  ctx.beginPath();
+  ctx.moveTo(0, -6);
+  ctx.lineTo(Math.cos(player.facing) * 14, -6 + Math.sin(player.facing) * 14);
+  ctx.stroke();
+  if (player.hasAxe) {
+    ctx.save();
+    ctx.translate(10, -14);
+    ctx.rotate(0.7);
+    ctx.strokeStyle = '#6b4a2a';
+    ctx.lineWidth = 3;
+    ctx.beginPath();
+    ctx.moveTo(0, -8);
+    ctx.lineTo(0, 10);
+    ctx.stroke();
+    ctx.fillStyle = '#9aa0a3';
+    ctx.fillRect(-2, -14, 10, 8);
     ctx.restore();
   }
-
-  drawFloaters(ctx, game) {
-    ctx.textAlign = 'center';
-    ctx.font = 'bold 17px Georgia, serif';
-    for (const f of game.floaters) {
-      ctx.fillStyle = 'rgba(0,0,0,0.6)';
-      ctx.fillText(f.text, f.x + 1, f.y - f.t * 34 + 1);
-      ctx.fillStyle = f.color;
-      ctx.fillText(f.text, f.x, f.y - f.t * 34);
-    }
-  }
-
-  // ---------- light & weather ----------
-
-  drawLighting(ctx, game, cam) {
-    const dark = game.sky.darkness();
-    const rainDim = game.sky.weather === 'Rain' ? 0.10 : 0;
-    const alpha = clamp(dark * 0.88 + rainDim, 0, 0.93);
-    const l = this.lctx;
-    l.clearRect(0, 0, VIEW_W, VIEW_H);
-    l.fillStyle = `rgba(10,14,38,${alpha})`;
-    l.fillRect(0, 0, VIEW_W, VIEW_H);
-    if (alpha > 0.03) {
-      l.globalCompositeOperation = 'destination-out';
-      const cut = (x, y, r, strength) => {
-        const g = l.createRadialGradient(x, y, r * 0.15, x, y, r);
-        g.addColorStop(0, `rgba(0,0,0,${strength})`);
-        g.addColorStop(1, 'rgba(0,0,0,0)');
-        l.fillStyle = g;
-        l.beginPath(); l.arc(x, y, r, 0, 7); l.fill();
-      };
-      const p = game.player;
-      cut(p.x - cam.x, p.y - cam.y, 120, alpha * 0.85);
-      for (const s of game.structures) {
-        if (s.kind === 'campfire') cut(s.x - cam.x, s.y - cam.y, FIRE_RADIUS * (game.sky.weather === 'Rain' ? 1.5 : 1.9), alpha);
-        if (s.kind === 'pyre' && game.pyreLit) cut(s.x - cam.x, s.y - cam.y, 300, alpha);
-      }
-      l.globalCompositeOperation = 'source-over';
-    }
-    ctx.drawImage(this.light, 0, 0);
-    // Warm tint pooled around the fires.
-    if (dark > 0.25) {
-      ctx.save();
-      ctx.globalCompositeOperation = 'lighter';
-      for (const s of game.structures) {
-        if (s.kind !== 'campfire' && !(s.kind === 'pyre' && game.pyreLit)) continue;
-        const r = s.kind === 'pyre' ? 240 : 130;
-        const g = ctx.createRadialGradient(s.x - cam.x, s.y - cam.y, 6, s.x - cam.x, s.y - cam.y, r);
-        g.addColorStop(0, 'rgba(255,150,50,0.20)');
-        g.addColorStop(1, 'rgba(255,150,50,0)');
-        ctx.fillStyle = g;
-        ctx.beginPath(); ctx.arc(s.x - cam.x, s.y - cam.y, r, 0, 7); ctx.fill();
-      }
-      ctx.restore();
-    }
-    // A low sun washes dawn and dusk amber.
-    const c = game.sky.cycle;
-    if ((c > 0.45 && c < 0.66) || c < 0.10) {
-      ctx.fillStyle = 'rgba(255,140,50,0.07)';
-      ctx.fillRect(0, 0, VIEW_W, VIEW_H);
-    }
-  }
-
-  drawRain(ctx, game) {
-    if (game.sky.weather !== 'Rain') return;
-    ctx.strokeStyle = 'rgba(190,215,240,0.4)';
-    ctx.lineWidth = 1.6;
+  // Swing arc flash.
+  if (player.swingTimer > 0.25) {
+    ctx.strokeStyle = 'rgba(255, 255, 255, 0.8)';
+    ctx.lineWidth = 3;
     ctx.beginPath();
-    for (let i = 0; i < 70; i++) {
-      const x = ((i * 173.3 + this.t * 620) % (VIEW_W + 60)) - 30;
-      const y = ((i * 311.7 + this.t * 880) % (VIEW_H + 40)) - 20;
-      ctx.moveTo(x, y); ctx.lineTo(x - 5, y + 15);
-    }
+    ctx.arc(0, -6, 34, player.facing - 0.9, player.facing + 0.9);
     ctx.stroke();
   }
+  // Gather progress ring.
+  if (player.gatherTimer > 0 && player.gatherTarget) {
+    const p = 1 - player.gatherTimer / 0.6;
+    ctx.strokeStyle = '#fff';
+    ctx.lineWidth = 3;
+    ctx.beginPath();
+    ctx.arc(0, -6, 22, -Math.PI / 2, -Math.PI / 2 + p * Math.PI * 2);
+    ctx.stroke();
+  }
+  ctx.restore();
+  if (player.sleeping) {
+    ctx.fillStyle = '#fff';
+    ctx.font = 'bold 13px sans-serif';
+    ctx.textAlign = 'center';
+    ctx.fillText('z z z', x + 18, y - 34);
+  }
+}
 
-  // ---------- HUD ----------
-
-  panel(ctx, x, y, w, h) {
-    ctx.fillStyle = PARCH;
-    ctx.strokeStyle = PARCH_EDGE;
+function drawCreature(renderer, c, time) {
+  const { ctx, camera } = renderer;
+  const x = c.x - camera.x;
+  const y = c.y - camera.y;
+  const flash = c.flash > 0;
+  ctx.save();
+  ctx.translate(x, y);
+  ctx.fillStyle = 'rgba(0,0,0,0.3)';
+  ctx.beginPath();
+  ctx.ellipse(0, 10, 14, 5, 0, 0, Math.PI * 2);
+  ctx.fill();
+  if (c.kind === 'boar') {
+    ctx.fillStyle = flash ? '#fff' : '#6b4a35';
+    ctx.beginPath();
+    ctx.ellipse(0, 0, 18, 11, 0, 0, Math.PI * 2);
+    ctx.fill();
+    ctx.beginPath();
+    ctx.arc(16, -4, 8, 0, Math.PI * 2);
+    ctx.fill();
+    ctx.fillStyle = '#e8d8b0';
+    ctx.beginPath();
+    ctx.moveTo(20, -10);
+    ctx.lineTo(24, -16);
+    ctx.lineTo(26, -8);
+    ctx.closePath();
+    ctx.fill();
+    ctx.fillStyle = '#f2e8c9';
+    ctx.beginPath();
+    ctx.moveTo(22, 2);
+    ctx.lineTo(28, 0);
+    ctx.lineTo(22, 6);
+    ctx.closePath();
+    ctx.fill();
+    ctx.fillStyle = '#1a1a1a';
+    ctx.beginPath();
+    ctx.arc(18, -6, 1.6, 0, Math.PI * 2);
+    ctx.fill();
+    // Bristled back.
+    ctx.strokeStyle = '#3a2a1e';
     ctx.lineWidth = 2;
+    for (let i = -2; i <= 2; i++) {
+      ctx.beginPath();
+      ctx.moveTo(i * 6, -9);
+      ctx.lineTo(i * 6 + 2, -15);
+      ctx.stroke();
+    }
+  } else {
+    ctx.fillStyle = flash ? '#fff' : '#5a5f6b';
     ctx.beginPath();
-    ctx.roundRect(x, y, w, h, 10);
-    ctx.fill(); ctx.stroke();
+    ctx.ellipse(0, 0, 15, 9, 0, 0, Math.PI * 2);
+    ctx.fill();
+    ctx.beginPath();
+    ctx.arc(13, -5, 7, 0, Math.PI * 2);
+    ctx.fill();
+    ctx.beginPath();
+    ctx.moveTo(10, -11);
+    ctx.lineTo(12, -18);
+    ctx.lineTo(15, -11);
+    ctx.closePath();
+    ctx.fill();
+    ctx.beginPath();
+    ctx.moveTo(16, -11);
+    ctx.lineTo(18, -18);
+    ctx.lineTo(21, -11);
+    ctx.closePath();
+    ctx.fill();
+    // Tail.
+    ctx.strokeStyle = '#4a4f5b';
+    ctx.lineWidth = 4;
+    ctx.beginPath();
+    ctx.moveTo(-14, -2);
+    ctx.quadraticCurveTo(-22, -10, -18, -16);
+    ctx.stroke();
+    // Eyes glow at night.
+    ctx.fillStyle = '#ffd23c';
+    ctx.beginPath();
+    ctx.arc(15, -7, 1.8, 0, Math.PI * 2);
+    ctx.fill();
   }
-
-  meter(ctx, x, y, w, label, value, color, icon) {
-    ctx.fillStyle = '#f3e3c2';
-    ctx.font = 'bold 13px Georgia, serif';
-    ctx.textAlign = 'left';
-    ctx.fillText(`${icon} ${label}`, x, y + 4);
-    ctx.fillStyle = 'rgba(0,0,0,0.6)';
-    ctx.fillRect(x + 86, y - 8, w, 13);
-    ctx.fillStyle = color;
-    ctx.fillRect(x + 86, y - 8, w * clamp(value, 0, 100) / 100, 13);
-    ctx.strokeStyle = 'rgba(243,227,194,0.5)';
-    ctx.lineWidth = 1;
-    ctx.strokeRect(x + 86, y - 8, w, 13);
-    if (value <= 22) {
-      ctx.fillStyle = Math.sin(this.t * 7) > 0 ? '#ff6a55' : '#f3e3c2';
-      ctx.font = 'bold 12px Georgia, serif';
-      ctx.fillText('!', x + 86 + w + 7, y + 4);
-    }
+  ctx.restore();
+  if (c.hp < (c.kind === 'boar' ? 3 : 2)) {
+    ctx.fillStyle = 'rgba(0,0,0,0.5)';
+    ctx.fillRect(x - 14, y - 28, 28, 4);
+    ctx.fillStyle = '#e84a3c';
+    ctx.fillRect(x - 14, y - 28, 28 * (c.hp / (c.kind === 'boar' ? 3 : 2)), 4);
   }
+}
 
-  drawHud(ctx, game) {
-    if (game.state === 'title') return;
-    const p = game.player;
-    // Meters, top-left.
-    this.panel(ctx, 14, 14, 300, 118);
-    this.meter(ctx, 28, 40, 168, 'HEALTH', p.health, '#d84a3a', '♥');
-    this.meter(ctx, 28, 66, 168, 'HUNGER', p.hunger, '#e89b3c', '🍖');
-    this.meter(ctx, 28, 92, 168, 'THIRST', p.thirst, '#3f9ed8', '💧');
-    this.meter(ctx, 28, 118, 168, 'WARMTH', p.warmth, '#e8d23c', '🔥');
-    // Day badge, top-centre: sun or moon on a little arc.
-    this.panel(ctx, VIEW_W / 2 - 105, 14, 210, 52);
-    ctx.fillStyle = '#f3e3c2';
-    ctx.font = 'bold 19px Georgia, serif';
-    ctx.textAlign = 'center';
-    ctx.fillText(game.sky.label(), VIEW_W / 2, 49);
-    const cyc = game.sky.cycle;
-    const ax = VIEW_W / 2 - 84 + cyc * 168;
-    ctx.fillStyle = game.sky.isNight ? '#cfd8ec' : '#ffd94d';
-    ctx.beginPath(); ctx.arc(ax, 26 - Math.sin(Math.min(cyc, 0.62) / 0.62 * Math.PI) * 8, 6, 0, 7); ctx.fill();
-    // Weather + score, top-right.
-    this.panel(ctx, VIEW_W - 224, 14, 210, 52);
-    ctx.fillStyle = '#f3e3c2';
-    ctx.font = 'bold 16px Georgia, serif';
-    ctx.fillText(`${game.sky.weather === 'Rain' ? '🌧' : game.sky.weather === 'Breeze' ? '🍃' : '☀'} ${game.sky.weather}`, VIEW_W - 172, 38);
-    ctx.font = '14px Georgia, serif';
-    ctx.fillText(`Score ${game.score}`, VIEW_W - 172, 58);
-    // Inventory strip, bottom-centre.
-    const invW = ITEM_ORDER.length * 62 + 16;
-    this.panel(ctx, VIEW_W / 2 - invW / 2, VIEW_H - 84, invW, 70);
-    ITEM_ORDER.forEach((kind, i) => {
-      const x = VIEW_W / 2 - invW / 2 + 12 + i * 62;
-      ctx.fillStyle = 'rgba(255,244,214,0.10)';
-      ctx.fillRect(x, VIEW_H - 76, 54, 40);
-      ctx.strokeStyle = 'rgba(201,168,106,0.6)';
-      ctx.strokeRect(x, VIEW_H - 76, 54, 40);
-      this.drawItemIcon(ctx, kind, x + 27, VIEW_H - 56);
-      ctx.fillStyle = '#f3e3c2';
-      ctx.font = 'bold 15px Georgia, serif';
-      ctx.textAlign = 'center';
-      ctx.fillText(String(p.inv[kind] ?? 0), x + 44, VIEW_H - 42);
-      ctx.font = '10px Georgia, serif';
-      ctx.fillStyle = 'rgba(243,227,194,0.75)';
-      ctx.fillText(`${i + 1} ${ITEM_NAMES[kind].split(' ')[0]}`, x + 27, VIEW_H - 22);
-    });
-    // Tool badges beside the strip.
-    ctx.font = 'bold 12px Georgia, serif';
-    ctx.textAlign = 'left';
-    const badges = [];
-    if (p.hasAxe) badges.push('🪓 Stone Axe');
-    if (p.hasWaterskin) badges.push(p.skinFilled ? '🫙 Skin: full (Q)' : '🫙 Skin: empty (Q)');
-    badges.forEach((b, i) => ctx.fillText(b, VIEW_W / 2 + invW / 2 + 12, VIEW_H - 52 + i * 18));
-    // Context prompt, above the strip.
-    if (game.state === 'playing') {
-      const ctxAction = p.contextAction(game.world, game);
-      ctx.font = 'bold 17px Georgia, serif';
-      ctx.textAlign = 'center';
-      const prompt = ctxAction ? ctxAction.label : 'B — Build & craft · Space — Swing';
-      ctx.fillStyle = 'rgba(0,0,0,0.55)';
-      const tw = ctx.measureText(prompt).width + 30;
-      ctx.beginPath(); ctx.roundRect(VIEW_W / 2 - tw / 2, VIEW_H - 122, tw, 30, 8); ctx.fill();
-      ctx.fillStyle = '#ffe9a8';
-      ctx.fillText(prompt, VIEW_W / 2, VIEW_H - 101);
-    }
-    // Toasts, under the day badge.
-    ctx.textAlign = 'center';
-    game.toasts.forEach((t, i) => {
-      ctx.font = 'bold 16px Georgia, serif';
-      ctx.fillStyle = `rgba(0,0,0,${0.5 * t.alpha})`;
-      ctx.fillText(t.text, VIEW_W / 2 + 1, 96 + i * 24 + 1);
-      ctx.fillStyle = `rgba(255,233,168,${t.alpha})`;
-      ctx.fillText(t.text, VIEW_W / 2, 96 + i * 24);
-    });
-    // Objective line, bottom-left: the road home, always in view.
-    ctx.textAlign = 'left';
-    ctx.font = 'italic 14px Georgia, serif';
-    ctx.fillStyle = 'rgba(243,227,194,0.85)';
-    const pyre = game.structures.some((s) => s.kind === 'pyre');
-    const objective = game.won ? '' : pyre ? 'Objective: light the signal pyre on the beach!'
-      : 'Objective: survive — build a Signal Pyre on the beach (B) and light it.';
-    if (objective) {
-      ctx.fillStyle = 'rgba(0,0,0,0.45)';
-      ctx.fillRect(12, VIEW_H - 34, ctx.measureText(objective).width + 16, 22);
-      ctx.fillStyle = 'rgba(243,227,194,0.9)';
-      ctx.fillText(objective, 20, VIEW_H - 19);
-    }
+function drawNightOverlay(renderer, world, weather) {
+  const { ctx } = renderer;
+  const light = daylight(world);
+  const darkness = 1 - light;
+  if (darkness <= 0.03) return;
+  ctx.fillStyle = `rgba(8, 14, 40, ${darkness * 0.62})`;
+  ctx.fillRect(0, 0, VIEW_W, VIEW_H);
+  // Firelight: a warm hole in the darkness around every lit flame.
+  const flames = [];
+  if (world.fire && world.fire.lit) flames.push(world.fire);
+  if (world.pyre && world.pyre.lit) flames.push(world.pyre);
+  for (const f of flames) {
+    const x = f.x - renderer.camera.x;
+    const y = f.y - renderer.camera.y;
+    const radius = 190 + Math.sin(Date.now() / 120) * 12;
+    const grad = ctx.createRadialGradient(x, y, 10, x, y, radius);
+    grad.addColorStop(0, 'rgba(255, 170, 60, 0.5)');
+    grad.addColorStop(1, 'rgba(255, 170, 60, 0)');
+    ctx.fillStyle = grad;
+    ctx.beginPath();
+    ctx.arc(x, y, radius, 0, Math.PI * 2);
+    ctx.fill();
   }
-
-  drawItemIcon(ctx, kind, x, y) {
-    ctx.save();
-    ctx.translate(x, y);
-    if (kind === 'wood') {
-      ctx.strokeStyle = '#8a6134'; ctx.lineWidth = 5;
-      ctx.beginPath(); ctx.moveTo(-9, 5); ctx.lineTo(9, -5); ctx.stroke();
-      ctx.fillStyle = '#c9a86a'; ctx.beginPath(); ctx.arc(9, -5, 3.4, 0, 7); ctx.fill();
-    } else if (kind === 'stone') {
-      ctx.fillStyle = '#9a9aa2';
-      ctx.beginPath(); ctx.moveTo(-9, 6); ctx.lineTo(-4, -6); ctx.lineTo(6, -7); ctx.lineTo(10, 5); ctx.closePath(); ctx.fill();
-    } else if (kind === 'fiber') {
-      ctx.strokeStyle = '#c9b458'; ctx.lineWidth = 2.6;
-      for (let i = -1; i <= 1; i++) { ctx.beginPath(); ctx.moveTo(i * 5, 8); ctx.quadraticCurveTo(i * 6, -2, i * 8, -9); ctx.stroke(); }
-    } else if (kind === 'berry') {
-      ctx.fillStyle = '#d23c4e';
-      ctx.beginPath(); ctx.arc(-4, 2, 5, 0, 7); ctx.arc(5, 3, 5, 0, 7); ctx.arc(0, -4, 5, 0, 7); ctx.fill();
-      ctx.fillStyle = '#3f7d3a'; ctx.fillRect(-1, -11, 2.4, 5);
-    } else if (kind === 'rawMeat') {
-      ctx.fillStyle = '#c25b6e';
-      ctx.beginPath(); ctx.ellipse(0, 0, 10, 7, -0.5, 0, 7); ctx.fill();
-      ctx.strokeStyle = '#f3e3d3'; ctx.lineWidth = 3.4;
-      ctx.beginPath(); ctx.moveTo(6, 4); ctx.lineTo(11, 9); ctx.stroke();
-    } else if (kind === 'cookedMeat') {
-      ctx.fillStyle = '#8a4f2a';
-      ctx.beginPath(); ctx.ellipse(0, 0, 10, 7, -0.5, 0, 7); ctx.fill();
-      ctx.strokeStyle = '#f3e3d3'; ctx.lineWidth = 3.4;
-      ctx.beginPath(); ctx.moveTo(6, 4); ctx.lineTo(11, 9); ctx.stroke();
-    }
-    ctx.restore();
+  // The moon in the sky strip.
+  const body = skyBody(world);
+  if (body.kind === 'moon') {
+    ctx.fillStyle = '#e8ecf2';
+    ctx.beginPath();
+    ctx.arc(body.x * VIEW_W, body.y * 90, 14, 0, Math.PI * 2);
+    ctx.fill();
+    ctx.fillStyle = 'rgba(180,190,205,0.7)';
+    ctx.beginPath();
+    ctx.arc(body.x * VIEW_W - 4, body.y * 90 - 3, 3, 0, Math.PI * 2);
+    ctx.arc(body.x * VIEW_W + 5, body.y * 90 + 4, 2, 0, Math.PI * 2);
+    ctx.fill();
   }
+}
 
-  // ---------- screens ----------
-
-  veil(ctx, a = 0.55) { ctx.fillStyle = `rgba(8,10,16,${a})`; ctx.fillRect(0, 0, VIEW_W, VIEW_H); }
-
-  bigTitle(ctx, text, y, size = 74) {
-    ctx.textAlign = 'center';
-    ctx.font = `bold ${size}px Georgia, serif`;
-    ctx.fillStyle = 'rgba(0,0,0,0.65)';
-    ctx.fillText(text, VIEW_W / 2 + 3, y + 3);
-    ctx.fillStyle = '#ffe9a8';
-    ctx.fillText(text, VIEW_W / 2, y);
+function drawRain(renderer, weather) {
+  const { ctx } = renderer;
+  if (weather.rain < 0.1) return;
+  ctx.strokeStyle = `rgba(180, 200, 230, ${0.25 + weather.rain * 0.35})`;
+  ctx.lineWidth = 1;
+  for (const drop of weather.drops) {
+    ctx.beginPath();
+    ctx.moveTo(drop.x, drop.y);
+    ctx.lineTo(drop.x - 4, drop.y + 14);
+    ctx.stroke();
   }
+}
 
-  drawTitle(ctx, game) {
-    this.veil(ctx, 0.35);
-    this.bigTitle(ctx, 'S H O R E B O U N D', 300);
-    ctx.fillStyle = '#f3e3c2';
-    ctx.font = 'italic 21px Georgia, serif';
-    ctx.textAlign = 'center';
-    ctx.fillText('Washed ashore alone. Gather, build, keep the fire alive —', VIEW_W / 2, 348);
-    ctx.fillText('and light the signal pyre on the beach to call the rescue ship.', VIEW_W / 2, 376);
-    ctx.font = '18px Georgia, serif';
-    const lines = [
-      'WASD / Arrows — move        E — gather, drink, cook, sleep',
-      'Space — swing (fight & chop)   1–6 — eat from your pack   Q — drink waterskin',
-      'B — build & craft: campfire, lean-to, waterskin, stone axe, signal pyre',
-      'By day the island feeds you. By night it hunts you. Fires keep the wolves off.',
+// ---- HUD ----
+
+function meterBar(ctx, x, y, label, value, color) {
+  ctx.fillStyle = PALETTE.hudBg;
+  ctx.fillRect(x, y, 168, 20);
+  ctx.fillStyle = color;
+  ctx.fillRect(x + 62, y + 5, 100 * Math.max(0, value / 100), 10);
+  ctx.strokeStyle = 'rgba(255,255,255,0.35)';
+  ctx.strokeRect(x + 62, y + 5, 100, 10);
+  ctx.fillStyle = PALETTE.hudText;
+  ctx.font = 'bold 11px sans-serif';
+  ctx.textAlign = 'left';
+  ctx.fillText(label, x + 6, y + 14);
+  ctx.textAlign = 'right';
+  ctx.fillText(String(Math.round(value)), x + 166, y + 14);
+  ctx.textAlign = 'left';
+}
+
+const ITEM_LABELS = {
+  berries: 'Berries',
+  meatRaw: 'Raw Boar',
+  meatCooked: 'Cooked Boar',
+  waterskin: 'Waterskin',
+};
+
+export function drawHud(renderer, game) {
+  const { ctx } = renderer;
+  const { player, world, weather, creatures } = game;
+  // Top-left: the four meters.
+  meterBar(ctx, 12, 12, 'HEALTH', player.health, '#d94a3c');
+  meterBar(ctx, 12, 36, 'HUNGER', player.hunger, '#e8a13c');
+  meterBar(ctx, 12, 60, 'THIRST', player.thirst, '#3c8fd9');
+  meterBar(ctx, 12, 84, 'WARMTH', player.warmth, '#ff7a3c');
+  // Top-right: day, clock and weather.
+  const hour = Math.floor(world.timeOfDay * 24);
+  const minute = Math.floor((world.timeOfDay * 24 - hour) * 60);
+  const clock = `${String(hour).padStart(2, '0')}:${String(minute).padStart(2, '0')}`;
+  const night = isNight(world);
+  ctx.fillStyle = PALETTE.hudBg;
+  ctx.fillRect(VIEW_W - 196, 12, 184, 44);
+  ctx.fillStyle = PALETTE.hudText;
+  ctx.font = 'bold 13px sans-serif';
+  ctx.textAlign = 'right';
+  ctx.fillText(`DAY ${world.day}  ${clock}`, VIEW_W - 22, 29);
+  ctx.font = '12px sans-serif';
+  ctx.fillText(night ? 'Night — wolves hunt' : weather.rain > 0.25 ? 'Rain — stay warm' : 'Daylight — gather', VIEW_W - 22, 47);
+  ctx.textAlign = 'left';
+  // Objective line under the clock.
+  const goal = world.pyre && world.pyre.lit
+    ? 'The ship is coming — stay alive!'
+    : world.pyre
+      ? 'Light the pyre on the beach (E)'
+      : world.fire
+        ? 'Build the signal pyre: 12 wood, 4 stone (B)'
+        : 'Gather wood and stone — build a campfire (B)';
+  ctx.fillStyle = 'rgba(12, 20, 12, 0.6)';
+  ctx.fillRect(VIEW_W - 196, 60, 184, 22);
+  ctx.fillStyle = '#ffe9a8';
+  ctx.font = '12px sans-serif';
+  ctx.textAlign = 'right';
+  ctx.fillText(goal, VIEW_W - 22, 75);
+  ctx.textAlign = 'left';
+  // Bottom: the pack and the gathered stock.
+  ctx.fillStyle = PALETTE.hudBg;
+  ctx.fillRect(12, VIEW_H - 74, 560, 62);
+  ctx.fillStyle = PALETTE.hudText;
+  ctx.font = 'bold 12px sans-serif';
+  ctx.fillText('PACK  (1-6 eat · Q drink · E gather · B build · Space swing)', 22, VIEW_H - 56);
+  ctx.font = '12px sans-serif';
+  player.pack.forEach((slot, i) => {
+    const label = ITEM_LABELS[slot.item] ?? slot.item;
+    ctx.fillStyle = slot.count > 0 ? PALETTE.hudText : 'rgba(242,232,201,0.4)';
+    ctx.fillText(`${i + 1} ${label} ×${slot.count}`, 22 + i * 118, VIEW_H - 36);
+  });
+  ctx.fillStyle = '#ffe9a8';
+  ctx.fillText(`Wood ${player.wood} · Stone ${player.stone} · Fibre ${player.fibre}${player.hasAxe ? ' · Axe' : ''}${player.water > 0 ? ` · Water ${player.water}` : ''}`, 22, VIEW_H - 20);
+  // Build menu, when open.
+  if (game.buildOpen) {
+    const items = [
+      ['Campfire', '5 wood, 3 stone'],
+      ['Lean-to', '8 wood, 6 fibre'],
+      ['Signal Pyre', '12 wood, 4 stone'],
+      ['Stone Axe', '3 wood, 2 stone'],
+      ['Waterskin', '4 fibre'],
     ];
-    lines.forEach((ln, i) => ctx.fillText(ln, VIEW_W / 2, 448 + i * 30));
-    ctx.font = 'bold 24px Georgia, serif';
-    ctx.fillStyle = Math.sin(this.t * 3) > -0.3 ? '#ffd94d' : '#f3e3c2';
-    ctx.fillText('Press ENTER to climb out of the surf', VIEW_W / 2, 640);
-  }
-
-  drawPause(ctx, game) {
-    this.veil(ctx);
-    this.bigTitle(ctx, 'PAUSED', 400, 54);
-    ctx.fillStyle = '#f3e3c2';
-    ctx.font = '19px Georgia, serif';
+    ctx.fillStyle = PALETTE.hudBg;
+    ctx.fillRect(VIEW_W / 2 - 150, VIEW_H / 2 - 96, 300, 170);
+    ctx.strokeStyle = '#f2e8c9';
+    ctx.strokeRect(VIEW_W / 2 - 150, VIEW_H / 2 - 96, 300, 170);
+    ctx.fillStyle = PALETTE.hudText;
+    ctx.font = 'bold 14px sans-serif';
     ctx.textAlign = 'center';
-    ctx.fillText('P or Esc — back to the island      M — sound on/off', VIEW_W / 2, 470);
-  }
-
-  drawBuildMenu(ctx, game) {
-    this.veil(ctx, 0.45);
-    const w = 560, h = 396, x = VIEW_W / 2 - w / 2, y = 250;
-    this.panel(ctx, x, y, w, h);
-    ctx.fillStyle = '#ffe9a8';
-    ctx.font = 'bold 26px Georgia, serif';
-    ctx.textAlign = 'center';
-    ctx.fillText('BUILD & CRAFT', VIEW_W / 2, y + 44);
-    ctx.font = '15px Georgia, serif';
-    ctx.fillStyle = '#f3e3c2';
-    ctx.fillText('Press the number to build it where you stand. B or Esc closes.', VIEW_W / 2, y + 70);
-    Object.entries(RECIPES).forEach(([id, r], i) => {
-      const yy = y + 108 + i * 52;
-      const afford = game.player.canAfford(r.needs);
-      const owned = (id === 'waterskin' && game.player.hasWaterskin) || (id === 'stoneAxe' && game.player.hasAxe);
-      ctx.textAlign = 'left';
-      ctx.font = 'bold 18px Georgia, serif';
-      ctx.fillStyle = owned ? '#9db38a' : afford ? '#ffe9a8' : 'rgba(243,227,194,0.45)';
-      const cost = Object.entries(r.needs).map(([k, v]) => `${v} ${ITEM_NAMES[k]}`).join(' + ');
-      ctx.fillText(`${r.key}  ${r.name}`, x + 28, yy);
-      ctx.textAlign = 'right';
-      ctx.fillText(owned ? 'crafted ✓' : cost, x + w - 28, yy);
-      ctx.textAlign = 'left';
-      ctx.font = 'italic 13.5px Georgia, serif';
-      ctx.fillStyle = 'rgba(243,227,194,0.8)';
-      ctx.fillText(r.blurb, x + 28, yy + 20);
+    ctx.fillText('BUILD  (press the number)', VIEW_W / 2, VIEW_H / 2 - 72);
+    ctx.font = '12px sans-serif';
+    items.forEach(([name, cost], i) => {
+      ctx.fillText(`${i + 1}. ${name} — ${cost}`, VIEW_W / 2, VIEW_H / 2 - 48 + i * 22);
     });
+    ctx.font = '11px sans-serif';
+    ctx.fillText('B or Esc closes', VIEW_W / 2, VIEW_H / 2 + 58);
+    ctx.textAlign = 'left';
   }
-
-  drawGameOver(ctx, game) {
-    this.veil(ctx, 0.62);
-    this.bigTitle(ctx, 'THE ISLAND KEEPS YOU', 330, 56);
-    ctx.fillStyle = '#f3e3c2';
-    ctx.font = 'italic 20px Georgia, serif';
+  // The player's own message line.
+  if (player.messageTimer > 0 && player.message) {
+    ctx.fillStyle = 'rgba(12, 20, 12, 0.72)';
+    const w = ctx.measureText(player.message).width + 24;
+    ctx.fillRect(VIEW_W / 2 - w / 2, VIEW_H - 108, w, 26);
+    ctx.fillStyle = '#fff';
+    ctx.font = '13px sans-serif';
     ctx.textAlign = 'center';
-    ctx.fillText(game.player.deathCause, VIEW_W / 2, 386);
-    ctx.font = 'bold 22px Georgia, serif';
-    ctx.fillText(`You survived ${game.sky.day} ${game.sky.day === 1 ? 'day' : 'days'} · Score ${game.score}`, VIEW_W / 2, 450);
-    ctx.font = '19px Georgia, serif';
-    ctx.fillText('Press R to wash ashore again', VIEW_W / 2, 520);
+    ctx.fillText(player.message, VIEW_W / 2, VIEW_H - 90);
+    ctx.textAlign = 'left';
   }
-
-  drawVictory(ctx, game) {
-    this.veil(ctx, 0.30);
-    this.bigTitle(ctx, 'RESCUED!', 320, 64);
-    ctx.fillStyle = '#f3e3c2';
-    ctx.font = 'italic 21px Georgia, serif';
+  // A red flash at the screen edge when hurt.
+  if (game.hurtFlash > 0) {
+    ctx.fillStyle = `rgba(200, 30, 20, ${Math.min(0.4, game.hurtFlash)})`;
+    ctx.fillRect(0, 0, VIEW_W, VIEW_H);
+  }
+  // Threat warning.
+  if (game.nearestThreat && !player.dead) {
+    ctx.fillStyle = '#ff6b5e';
+    ctx.font = 'bold 13px sans-serif';
     ctx.textAlign = 'center';
-    ctx.fillText('The smoke column rises, a horn answers from the horizon,', VIEW_W / 2, 372);
-    ctx.fillText('and a ship\'s boat is rowing for your beach.', VIEW_W / 2, 400);
-    ctx.font = 'bold 23px Georgia, serif';
-    ctx.fillText(`Home on day ${game.sky.day} · Score ${game.score}`, VIEW_W / 2, 466);
-    ctx.font = '19px Georgia, serif';
-    ctx.fillText('Press R to play the island again', VIEW_W / 2, 536);
+    ctx.fillText(`⚠ ${game.nearestThreat.kind === 'wolf' ? 'Wolf' : 'Boar'} close — swing with Space!`, VIEW_W / 2, 118);
+    ctx.textAlign = 'left';
+  }
+}
+
+function drawTitleScreen(renderer, game) {
+  const { ctx } = renderer;
+  ctx.fillStyle = 'rgba(8, 16, 10, 0.82)';
+  ctx.fillRect(0, 0, VIEW_W, VIEW_H);
+  ctx.fillStyle = '#f2e8c9';
+  ctx.textAlign = 'center';
+  ctx.font = 'bold 52px Georgia, serif';
+  ctx.fillText('SHOREBOUND', VIEW_W / 2, 150);
+  ctx.font = 'italic 17px Georgia, serif';
+  ctx.fillStyle = '#e8c98a';
+  ctx.fillText('You washed ashore alone. Survive the island. Light the pyre. Go home.', VIEW_W / 2, 186);
+  ctx.font = '15px sans-serif';
+  ctx.fillStyle = '#f2e8c9';
+  const lines = [
+    'WASD / arrows — move · Shift — run · E — gather / use · Space — swing',
+    'B — build (campfire, lean-to, signal pyre) · 1-6 — eat · Q — drink',
+    'Chop pines and palms, pick berries, pull fibre, drink from the pond.',
+    'Boars charge by day. Wolves hunt by night — stay in the firelight.',
+    'Cook meat at the fire. Sleep in the lean-to to reach the dawn.',
+    'Build the signal pyre on the beach and light it to call the rescue ship.',
+  ];
+  lines.forEach((line, i) => ctx.fillText(line, VIEW_W / 2, 250 + i * 28));
+  ctx.font = 'bold 17px sans-serif';
+  ctx.fillStyle = '#ffd23c';
+  ctx.fillText('Press ENTER or click to begin', VIEW_W / 2, 470);
+  ctx.textAlign = 'left';
+}
+
+function drawEndScreen(renderer, game) {
+  const { ctx } = renderer;
+  const won = game.player.rescued;
+  ctx.fillStyle = won ? 'rgba(20, 50, 30, 0.85)' : 'rgba(40, 10, 10, 0.85)';
+  ctx.fillRect(0, 0, VIEW_W, VIEW_H);
+  ctx.fillStyle = '#f2e8c9';
+  ctx.textAlign = 'center';
+  ctx.font = 'bold 44px Georgia, serif';
+  ctx.fillText(won ? 'RESCUED!' : 'THE ISLAND KEEPS YOU', VIEW_W / 2, 220);
+  ctx.font = '16px sans-serif';
+  ctx.fillText(
+    won
+      ? `The ship saw your smoke on day ${game.world.day}. You survived ${game.world.day} day${game.world.day > 1 ? 's' : ''} on Shorebound.`
+      : `You survived ${game.world.day} day${game.world.day > 1 ? 's' : ''}. Press R to wash ashore again.`,
+    VIEW_W / 2,
+    270,
+  );
+  if (!won) {
+    ctx.font = 'bold 16px sans-serif';
+    ctx.fillStyle = '#ffd23c';
+    ctx.fillText('Press R to try again', VIEW_W / 2, 320);
+  }
+  ctx.textAlign = 'left';
+}
+
+// The frame: world, then light, then weather, then HUD, then screens.
+export function drawFrame(renderer, game, time) {
+  const { ctx, camera } = renderer;
+  const { world, player, creatures, weather } = game;
+  ctx.clearRect(0, 0, VIEW_W, VIEW_H);
+  // Daylight sky tint behind the island.
+  const light = daylight(world);
+  ctx.fillStyle = light > 0.6 ? '#9ec8e8' : light > 0.3 ? '#7a9cc0' : '#16233f';
+  ctx.fillRect(0, 0, VIEW_W, VIEW_H);
+  drawTerrain(renderer, world);
+  // Draw everything in depth order: nodes, structures, creatures, player.
+  const drawables = [];
+  for (const node of world.nodes) drawables.push({ y: node.y, draw: () => drawNode(renderer, node, time) });
+  drawables.push({ y: world.camp.y, draw: () => drawStructure(renderer, world) });
+  for (const c of [...creatures.boars, ...creatures.wolves]) {
+    drawables.push({ y: c.y, draw: () => drawCreature(renderer, c, time) });
+  }
+  drawables.push({ y: player.y, draw: () => drawPlayer(renderer, player, time) });
+  drawables.sort((a, b) => a.y - b.y);
+  for (const d of drawables) d.draw();
+  // A rescue ship sails in once the pyre burns.
+  if (world.pyre && world.pyre.lit) {
+    const p = Math.min(1, game.shipTimer / 6);
+    const sx = VIEW_W - 180 + p * 60;
+    const sy = 60 + Math.sin(time * 0.8) * 3;
+    ctx.fillStyle = '#5a3a22';
+    ctx.fillRect(sx - 30, sy, 60, 10);
+    ctx.fillStyle = '#f2e8c9';
+    ctx.beginPath();
+    ctx.moveTo(sx, sy - 34);
+    ctx.lineTo(sx + 26, sy);
+    ctx.lineTo(sx, sy);
+    ctx.closePath();
+    ctx.fill();
+    ctx.fillStyle = '#ffd23c';
+    ctx.font = 'bold 13px sans-serif';
+    ctx.textAlign = 'center';
+    ctx.fillText('A ship! It sees the smoke!', VIEW_W / 2, 150);
+    ctx.textAlign = 'left';
+  }
+  drawNightOverlay(renderer, world, weather);
+  drawRain(renderer, weather);
+  if (game.started) drawHud(renderer, game);
+  if (!game.started) drawTitleScreen(renderer, game);
+  if (player.dead || player.rescued) drawEndScreen(renderer, game);
+  // Camera shake after a hit.
+  if (renderer.shake > 0) {
+    renderer.shake -= 0.016;
+    camera.x += (Math.random() - 0.5) * renderer.shake * 8;
+    camera.y += (Math.random() - 0.5) * renderer.shake * 8;
   }
 }
